@@ -5,7 +5,9 @@ use crate::date;
 use crate::firewall::{blockable, Blocked};
 use crate::update;
 use crate::gfx::{bold, rect, symbol, text, title, Align, Font, Gfx, Rect, Shared};
+use crate::motion::{fade, mix, Motion};
 use crate::settings::Settings;
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::Sender;
@@ -34,10 +36,13 @@ pub enum Period { Today, Week, Month, Cycle, Last, All }
 pub enum Page { Overview, Insights, Settings }
 
 #[derive(Clone, PartialEq, Debug)]
-pub enum Act { Period(Period), Net(String), Table, Limit, Field(usize), Save, App(String), Refresh, WinSettings, Page(Page), Week(i64), StartDay(i32), Hotspot(&'static str), Folder, Set(&'static str, &'static str), Startup, Toggle(&'static str, bool), Export, ClearSearch, Block(String, bool), Unblock(String), CheckUpdate, GetUpdate, Min, Max, Close }
+pub enum Act { Period(Period), Net(String), Table, Limit, Field(usize), Save, App(String), Refresh, WinSettings, Page(Page), Week(i64), StartDay(i32), Hotspot(&'static str), Folder, Set(&'static str, &'static str), Startup, Toggle(&'static str, bool), Export, ClearSearch, Leave, Block(String, bool), Unblock(String), CheckUpdate, GetUpdate, Min, Max, Close }
 
 /// Things only the window itself can do.
-pub enum Ask { Nothing, WinSettings, Changed, Startup, Export, Folder, Block(bool, Vec<String>), CheckUpdate, GetUpdate, Min, Max, Close }
+pub enum Ask { Nothing, WinSettings, Changed, Startup, Export, Leave, Folder, Block(bool, Vec<String>), CheckUpdate, GetUpdate, Min, Max, Close }
+
+/// A refresh someone is waiting for. `ended` is when it finished, 0 before that.
+struct Job { done: u32, total: u32, ok: bool, since: i64, ended: i64 }
 
 struct Zone { r: Rect, act: Act }
 #[derive(Default, Clone, Copy)]
@@ -64,6 +69,12 @@ pub struct Ui {
     update: Option<String>,
     pub update_note: String,
     export_waits: bool,
+    pub motion: RefCell<Motion>,
+    job: Option<Job>,
+    older: Option<(u32, u32)>,
+    /// The window was left on purpose; say when reading is finished.
+    pub left: bool,
+    asked: i64,
     pub startup: bool,
     /// Whether Ctrl+Alt+N could be claimed; another app may already have it.
     pub hotkey: bool,
@@ -85,6 +96,8 @@ pub struct Ui {
     zones: Vec<Zone>,
     panels: [Panel; 3], // networks, main column, apps
     chart: Rect,
+    /// The whole graph or heatmap, with its columns and rows.
+    grid: (Rect, usize, usize),
     live: (Rect, Rect), // speed card and the area it may draw in
     drag: Option<(usize, f32, f32)>,
     cmds: Sender<Cmd>,
@@ -123,8 +136,8 @@ impl Ui {
     pub fn new(settings: Settings, dark: bool, cmds: Sender<Cmd>, latest: Arc<AtomicU32>) -> Self {
         Self {
             settings, dark, maximized: false, period: Period::Month, net: String::new(), snap: Default::default(), apps: vec![], loaded: false, grow: 1.0, logo: None,
-            fields: Default::default(), help: String::new(), focus: None, blocked: None, block_note: String::new(), update: None, update_note: String::new(), export_waits: false, startup: false, hotkey: true, search: String::new(), page: Page::Overview, week: date::monday(date::today()) - 7, insights: None, session: None, loading: false, status: "Reading from Windows...".into(), table: false, limit_open: false, typing: None,
-            open: None, detail: None, speeds: Default::default(), counters: None, mouse: (-1.0, -1.0), zones: vec![], panels: Default::default(), chart: Rect::default(), live: Default::default(), drag: None, cmds, latest,
+            fields: Default::default(), help: String::new(), focus: None, blocked: None, block_note: String::new(), update: None, update_note: String::new(), export_waits: false, motion: Default::default(), job: None, older: None, left: false, asked: date::now(), startup: false, hotkey: true, search: String::new(), page: Page::Overview, week: date::monday(date::today()) - 7, insights: None, session: None, loading: false, status: "Reading from Windows...".into(), table: false, limit_open: false, typing: None,
+            open: None, detail: None, speeds: Default::default(), counters: None, mouse: (-1.0, -1.0), zones: vec![], panels: Default::default(), chart: Rect::default(), grid: Default::default(), live: Default::default(), drag: None, cmds, latest,
         }
     }
 
@@ -170,7 +183,8 @@ impl Ui {
     fn request(&mut self, refresh: bool, quiet: bool) {
         self.loading = true;
         let id = self.latest.fetch_add(1, Ordering::Relaxed) + 1;
-        if !refresh { self.grow = 0.0; self.loaded = false; self.apps.clear() }
+        if refresh && !quiet { self.job = Some(Job { done: 0, total: 0, ok: true, since: date::now(), ended: 0 }) }
+        if !refresh { self.asked = date::now(); self.grow = 0.0; self.loaded = false; self.apps.clear() }
         let (mut from, to) = self.range();
         if self.period == Period::All { from = 0 } // the reader knows how far back it goes
         let _ = self.cmds.send(Cmd::Load { id, from, to, net: self.net.clone(), refresh, quiet });
@@ -192,7 +206,15 @@ impl Ui {
             }
             Msg::Apps(id, a) => if id == self.latest.load(Ordering::Relaxed) { self.apps = a; self.loaded = true; self.ask_detail(); self.ask_insights() },
             Msg::Insights(i) => self.insights = Some(i),
-            Msg::Idle(id) => if id == self.latest.load(Ordering::Relaxed) { self.loading = false },
+            Msg::Idle(id, ok) => if id == self.latest.load(Ordering::Relaxed) {
+                self.loading = false;
+                if let Some(j) = self.job.as_mut().filter(|j| j.ended == 0) { j.ended = date::now(); j.ok = ok }
+            },
+            Msg::Progress(done, total) => {
+                let j = self.job.get_or_insert(Job { done, total, ok: true, since: date::now(), ended: 0 });
+                (j.done, j.total, j.ended) = (done, total, 0);
+            }
+            Msg::Older(done, total) => self.older = (total > 0).then_some((done, total)),
             Msg::Detail(app, net, d) => self.detail = Some((app, net, d)),
             Msg::Blocked(b, note) => { if b.is_some() { self.blocked = b } self.block_note = note }
             Msg::Update(None) => self.update_note = "Couldn't reach GitHub. Check your connection and try again.".into(),
@@ -233,6 +255,105 @@ impl Ui {
     /// True once, when an export that was waiting for the apps can go ahead.
     pub fn export_due(&mut self) -> bool { self.loaded && std::mem::take(&mut self.export_waits) }
 
+    /// Once a second: puts the button back a moment after a refresh. True if the window needs a new picture.
+    pub fn second(&mut self) -> bool {
+        let Some(j) = &self.job else { return false };
+        if j.ended > 0 && date::now() - j.ended > 12_000_000 { self.job = None }
+        true
+    }
+
+    /// Worth leaving for: older history is being read, or a refresh takes more than 3 seconds.
+    fn long_wait(&self) -> bool { self.older.is_some() || self.job.as_ref().is_some_and(|j| j.ended == 0 && date::now() - j.since > 30_000_000) }
+
+    /// What to say to someone who left, once everything has been read.
+    pub fn left_note(&mut self) -> Option<String> {
+        if !self.left || self.loading || self.older.is_some() || self.job.as_ref().is_some_and(|j| j.ended == 0) { return None }
+        self.left = false;
+        let today = sz(total(self.sum("", date::today(), i64::MAX)));
+        Some(if self.job.as_ref().is_some_and(|j| !j.ok) { "Finished, but Windows couldn't read everything. Click to open.".into() } else { format!("Everything has been read. Today: {today}. Click to open.") })
+    }
+
+    // ---- movement ----
+
+    fn glide(&self, key: &str, to: f32, quick: f32, near: f32) -> (f32, f32) { self.motion.borrow_mut().glide(key, to, quick, near) }
+
+    /// Both ends of a sliding pill. The front end is quicker, so it stretches on the way.
+    fn pill(&self, key: &str, from: f32, to: f32) -> (f32, f32) {
+        let (a, b) = (format!("{key}<"), format!("{key}>"));
+        let ahead = self.motion.borrow().peek(&a).is_none_or(|x| from >= x);
+        let (qa, qb) = if ahead { (19.0, 30.0) } else { (30.0, 19.0) };
+        (self.glide(&a, from, qa, 0.2).0, self.glide(&b, to, qb, 0.2).0)
+    }
+
+    /// A progress line. While it moves, its end leans into the direction of travel, more the faster it goes.
+    #[allow(clippy::too_many_arguments)]
+    fn bar(&self, s: &Shared, g: &Gfx, key: &str, r: Rect, share: f32, track: u32, color: u32) {
+        g.fill(r, r.h / 2.0, track);
+        let (f, v) = self.glide(key, share.clamp(0.0, 1.0), 12.0, 0.0008);
+        if f <= 0.0 { return }
+        let w = (r.w * f).max(r.h).min(r.w);
+        let lean = (v * r.w * 0.05).clamp(-r.h * 1.4, r.h * 1.4);
+        if lean.abs() < 0.5 { g.fill(rect(r.x, r.y, w, r.h), r.h / 2.0, color); return }
+        self.leaning(s, g, r, w, lean, r.h / 2.0, color);
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn leaning(&self, s: &Shared, g: &Gfx, r: Rect, w: f32, lean: f32, radius: f32, color: u32) {
+        let cut = g.clip_round(s, r, radius);
+        let _ = g.area(s, &[(r.x, r.y), (r.x + w + lean / 2.0, r.y), (r.x + w - lean / 2.0, r.y + r.h), (r.x, r.y + r.h)], color);
+        if cut { g.unclip_round() }
+    }
+
+    /// How strongly placeholders cover an area: 1 while waiting, then fading to 0 over the real content.
+    /// For short waits the area just stays empty, so switching between saved views doesn't flicker.
+    fn veil(&self, key: &str, ready: bool) -> f32 {
+        if ready { return self.glide(key, 0.0, 14.0, 0.01).0 }
+        let mut m = self.motion.borrow_mut();
+        if date::now() - self.asked < 1_500_000 { m.want(50); return 1.0 }
+        m.set(key, 1.0);
+        if m.on { m.want(120) }
+        1.0
+    }
+    /// Placeholder shapes on top of an area of the given color.
+    fn bones(&self, g: &Gfx, v: f32, cover: Rect, back: u32, shapes: &[Rect]) {
+        if v <= 0.0 { return }
+        let t = self.theme();
+        g.fill(cover, 0.0, fade(back, v));
+        if v >= 1.0 && date::now() - self.asked < 1_500_000 { return }
+        let beat = if self.motion.borrow().on { ((date::now() / 10_000 % 1600) as f32 / 1600.0 * std::f32::consts::TAU).sin() * 0.5 + 0.5 } else { 0.0 };
+        for r in shapes { g.fill(*r, (r.h / 2.0).min(6.0), fade(mix(t.grid, t.hover, beat * 0.8), v)) }
+    }
+    /// The share for one row of a list: upper rows hand over first.
+    fn row_veil(v: f32, i: usize, n: usize) -> f32 { (v * 1.5 - 0.5 * (1.0 - (i + 1) as f32 / n as f32)).clamp(0.0, 1.0) }
+
+    /// The refresh button, which turns into its own progress bar while Windows is being read.
+    fn draw_refresh(&mut self, s: &Shared, g: &Gfx, r: Rect, clip: &Rect) {
+        let t = self.theme();
+        let busy = self.job.as_ref().is_some_and(|j| j.ended == 0);
+        let hot = !busy && self.zone(r, clip, Act::Refresh);
+        let m = self.glide("job", self.job.is_some() as u32 as f32, 15.0, 0.004).0;
+        let radius = 8.0 + 7.0 * m;
+        g.fill(r, radius, if hot { t.base } else { t.grid });
+        g.outline(r, radius, 1.0, t.base);
+        g.text(s, "Refresh", r.x, r.y + 6.0, r.w, text(13), fade(t.ink, 1.0 - 2.0 * m), Align::Center);
+        if m <= 0.0 { return }
+        let (share, label) = match &self.job {
+            Some(j) if j.ended > 0 => (1.0, if j.ok { "\u{2713}  Up to date".to_string() } else { "Not everything was read".into() }),
+            Some(j) if j.total > 0 => (j.done as f32 / j.total as f32, format!("Reading {} of {}", (j.done + 1).min(j.total), j.total)),
+            Some(_) => (0.0, "Reading...".into()),
+            None => (1.0, String::new()),
+        };
+        let (f, v) = self.glide("job share", share, 9.0, 0.001);
+        let lean = (v * r.w * 0.09).clamp(-16.0, 16.0);
+        let ink = fade(t.ink, 2.0 * m - 1.0);
+        g.text(s, &label, r.x, r.y + 6.0, r.w, text(13), ink, Align::Center);
+        if f <= 0.0 { return }
+        self.leaning(s, g, r, r.w * f, lean, radius, fade(ACCENT, m));
+        // The same words in white where the bar has passed.
+        g.clip(rect(r.x, r.y, r.w * f, r.h));
+        g.text(s, &label, r.x, r.y + 6.0, r.w, text(13), fade(WHITE, 2.0 * m - 1.0), Align::Center);
+        g.unclip();
+    }
+
     /// A new version nobody has been told about yet.
     pub fn update_due(&mut self) -> Option<String> {
         let v = self.update.clone()?;
@@ -248,7 +369,11 @@ impl Ui {
         let b = self.blocked.as_ref()?;
         (n > 0).then(|| (exes.filter(|e| b.paths.contains(&e.to_lowercase())).count(), n))
     }
-    pub fn in_chart(&self, p: (f32, f32)) -> bool { (self.page != Page::Overview || !self.table) && self.chart.has(p) }
+    /// The bar or square of the graph at a point.
+    pub fn cell(&self, p: (f32, f32)) -> Option<(usize, usize)> {
+        let (r, cols, rows) = self.grid;
+        self.chart.has(p).then(|| (((p.0 - r.x) / r.w * cols as f32) as usize, ((p.1 - r.y) / r.h * rows as f32) as usize))
+    }
 
     fn thumb(&self, i: usize) -> Option<Rect> {
         let p = &self.panels[i];
@@ -345,6 +470,7 @@ impl Ui {
                 if matches!(self.period, Period::Cycle | Period::Last) { self.load(false) }
             }
             Act::Hotspot(v) => if let Some(n) = &self.snap.current { let _ = self.settings.set(&format!("hotspot:{n}"), (v != "auto").then(|| v.into())); }
+            Act::Leave => return Ask::Leave,
             Act::Folder => return Ask::Folder,
             Act::Set(k, v) => {
                 self.help = self.settings.set(k, Some(v.into())).err().map_or(String::new(), |e| format!("Couldn't save: {e}"));
@@ -478,8 +604,10 @@ impl Ui {
         let t = self.theme();
         let all = rect(0.0, 0.0, w, h);
         self.zones.clear();
+        self.motion.borrow_mut().begin(date::now());
         g.fill(all, 0.0, t.page);
         self.draw_side(s, g, h);
+        self.motion.borrow_mut().in_side(false);
 
         let x = SIDE + 24.0;
         let right = w - 24.0;
@@ -494,19 +622,42 @@ impl Ui {
         if let Some(z) = self.focus.as_ref().and_then(|f| self.zones.iter().find(|z| z.act == *f)) { g.outline(rect(z.r.x - 1.0, z.r.y - 1.0, z.r.w + 2.0, z.r.h + 2.0), 9.0, 2.0, t.down) }
     }
 
+    /// Draws only the sidebar again, for movement that is only there.
+    pub fn draw_side_only(&mut self, s: &Shared, g: &Gfx, h: f32) {
+        let mut rest = std::mem::take(&mut self.zones);
+        rest.retain(|z| z.r.x >= SIDE);
+        self.motion.borrow_mut().begin_side(date::now());
+        g.clip(rect(0.0, 0.0, SIDE, h));
+        self.draw_side(s, g, h);
+        g.unclip();
+        self.motion.borrow_mut().in_side(false);
+        self.zones.append(&mut rest);
+    }
+
     /// A row of choices where one is picked.
     fn switch(&mut self, s: &Shared, g: &Gfx, sr: Rect, clip: &Rect, options: impl Iterator<Item = ((String, Act, bool), f32)>) {
         let t = self.theme();
         g.fill(sr, 11.0, t.card);
         g.outline(sr, 11.0, 1.0, t.line);
+        let list: Vec<_> = options.collect();
+        let mut px = 3.0;
+        let mut at = None;
+        for ((_, _, on), pw) in &list { if *on { at = Some((px, px + pw)) } px += pw }
+        let pill = match (at, list.first()) { (Some((a, b)), Some(((_, act, _), _))) => self.pill(&format!("{act:?}"), a, b), _ => (0.0, 0.0) };
         let mut px = sr.x + 3.0;
-        for ((name, act, on), pw) in options {
+        let mut words = Vec::new();
+        for ((name, act, on), pw) in list {
             let r = rect(px, sr.y + 3.0, pw, sr.h - 6.0);
             let hot = self.zone(r, clip, act);
-            if on { g.fill(r, 8.0, ACCENT) }
             if hot && !on { g.fill(r, 8.0, t.hover) }
-            g.text(s, &name, r.x, r.y + (r.h - 17.0) / 2.0, r.w, text(13), if on { WHITE } else if hot { t.ink } else { t.ink2 }, Align::Center);
+            words.push((name, r, hot));
             px += pw;
+        }
+        if at.is_some() { g.fill(rect(sr.x + pill.0, sr.y + 3.0, pill.1 - pill.0, sr.h - 6.0), 8.0, ACCENT) }
+        for (name, r, hot) in words {
+            // White only as far as the pill is under the word.
+            let under = ((sr.x + pill.1).min(r.x + r.w) - (sr.x + pill.0).max(r.x)).max(0.0) / r.w;
+            g.text(s, &name, r.x, r.y + (r.h - 17.0) / 2.0, r.w, text(13), mix(if hot { t.ink } else { t.ink2 }, WHITE, under), Align::Center);
         }
     }
 
@@ -541,16 +692,20 @@ impl Ui {
     fn draw_side(&mut self, s: &Shared, g: &Gfx, h: f32) {
         let t = self.theme();
         let (from, to) = self.range();
+        self.motion.borrow_mut().in_side(true);
         g.fill(rect(0.0, 0.0, SIDE, h), 0.0, t.side);
         g.fill(rect(SIDE - 1.0, 0.0, 1.0, h), 0.0, t.line);
         if let Some(l) = &self.logo { g.icon(l, rect(22.0, 18.0, 32.0, 32.0)) }
         g.text(s, "Data Usage", 65.0, 23.0, 170.0, bold(16), t.ink, Align::Left);
         let side = rect(0.0, 0.0, SIDE, h);
+        let place = 66.0 + 36.0 * match self.page { Page::Overview => 0.0, Page::Insights => 1.0, Page::Settings => 2.0 };
+        let nav = self.pill("nav", place, place + 34.0);
+        g.fill(rect(14.0, nav.0, 219.0, nav.1 - nav.0), 9.0, t.sel);
         for (i, (p, icon, name)) in [(Page::Overview, "\u{e80f}", "Overview"), (Page::Insights, "\u{e9d2}", "Insights"), (Page::Settings, "\u{e713}", "Settings")].into_iter().enumerate() {
             let r = rect(14.0, 66.0 + 36.0 * i as f32, 219.0, 34.0);
             let hot = self.zone(r, &side, Act::Page(p));
             let on = self.page == p;
-            if on { g.fill(r, 9.0, t.sel) } else if hot { g.fill(r, 9.0, t.hover) }
+            if hot && !on { g.fill(r, 9.0, t.hover) }
             g.text(s, icon, r.x + 10.0, r.y + 9.5, 20.0, symbol(15), if on { t.down } else { t.ink2 }, Align::Left);
             g.text(s, name, r.x + 36.0, r.y + 8.0, 160.0, text(13), t.ink, Align::Left);
         }
@@ -562,13 +717,22 @@ impl Ui {
             g.text(s, "Show all", r.x, 187.0, r.w - 10.0, text(12), t.down, Align::Right);
         }
         g.text(s, concat!("Version ", env!("CARGO_PKG_VERSION")), 24.0, h - 28.0, 200.0, text(12), t.ink2, Align::Left);
-        self.button(s, g, rect(14.0, h - 66.0, 219.0, 30.0), &side, "Refresh", Act::Refresh);
+        self.draw_refresh(s, g, rect(14.0, h - 66.0, 219.0, 30.0), &side);
         let status = match self.settings.refresh() {
             n if n > 0 && self.status.starts_with("Updated") => format!("{}, refreshes every {}", self.status, if n < 60 { format!("{n} s") } else { format!("{} min", n / 60) }),
             _ => self.status.clone(),
         };
+        let status = self.older.map_or(status, |(a, b)| format!("Reading older history: {a} of {b} parts"));
         let mut sh = s.wrapped_height(&status, text(12), 205.0);
         g.wrap(s, &status, 24.0, h - 76.0 - sh, 205.0, text(12), t.ink2);
+        if let Some((a, b)) = self.older {
+            sh += 14.0;
+            self.bar(s, g, "older", rect(24.0, h - 76.0 - sh, 199.0, 6.0), a as f32 / b as f32, t.grid, t.down);
+        }
+        if self.long_wait() {
+            sh += 40.0;
+            self.button(s, g, rect(14.0, h - 76.0 - sh, 219.0, 30.0), &side, "Leave and get notified", Act::Leave);
+        }
         if let Some(v) = self.update.clone() {
             sh += 40.0;
             self.button(s, g, rect(14.0, h - 76.0 - sh, 219.0, 30.0), &side, &format!("Get version {v}"), Act::GetUpdate);
@@ -589,8 +753,7 @@ impl Ui {
             let known = self.ready();
             let aw = g.text(s, &if known { sz(b) } else { "\u{2026}".into() }, x, row.y + 6.0, w, text(13), t.ink, Align::Right);
             g.text(s, &n, x, row.y + 6.0, w - aw - 10.0, text(13), t.ink, Align::Left);
-            g.fill(rect(x, row.y + 28.0, w, 5.0), 2.5, t.grid);
-            if b > 0 { g.fill(rect(x, row.y + 28.0, (w * share as f32).max(5.0), 5.0), 2.5, t.down) }
+            self.bar(s, g, &format!("net:{n}"), rect(x, row.y + 28.0, w, 5.0), share as f32, t.grid, t.down);
             let part = if !known { String::new() } else if share > 0.0 && share < 0.01 { "Under 1% of total".into() } else { format!("{:.0}% of total", share * 100.0) };
             let mut tx = x;
             if live {
@@ -599,6 +762,11 @@ impl Ui {
             }
             g.text(s, &part, tx, row.y + 37.0, x + w - tx, text(11), t.ink2, if live { Align::Right } else { Align::Left });
             y += row.h + 2.0;
+        }
+        let v = self.veil("nets", self.ready());
+        for i in 0..4 {
+            let q = rect(r.x, r.y + 60.0 * i as f32, 219.0, 60.0);
+            self.bones(g, Self::row_veil(v, i, 4), q, t.side, &[rect(q.x + 10.0, q.y + 9.0, 92.0 - 9.0 * (i % 3) as f32, 12.0), rect(q.x + 161.0, q.y + 9.0, 48.0, 12.0), rect(q.x + 10.0, q.y + 28.0, 199.0, 5.0), rect(q.x + 10.0, q.y + 40.0, 62.0, 9.0)]);
         }
         g.unclip();
         let content = y + self.panels[0].scroll - r.y;
@@ -688,7 +856,17 @@ impl Ui {
             for (i, b) in shown.iter().enumerate() { cols(g, area.y + 24.0 * (i + 1) as f32, [&b.tip, &sz(total(b.b)), &sz(b.b.0), &sz(b.b.1)], t.ink) }
         } else {
             self.chart = rect(area.x + 52.0, area.y, area.w - 52.0, area.h).cut(&view);
+            self.grid = (rect(area.x + 52.0, area.y, area.w - 52.0, area.h), buckets.len(), 1);
             self.draw_chart(s, g, area, &buckets);
+        }
+        let v = self.veil("main", ready);
+        if v > 0.0 {
+            self.bones(g, v, rect(x, c.y + 12.0, iw - 186.0, 82.0), t.card, &[rect(x, c.y + 24.0, 190.0, 38.0), rect(x, c.y + 75.0, 236.0, 12.0)]);
+            for i in 0..4 { let sx = x + iw / 4.0 * i as f32; self.bones(g, v, rect(sx, c.y + 126.0, iw / 4.0, 26.0), t.card, &[rect(sx, c.y + 131.0, 74.0, 15.0)]) }
+            let (n, base) = (18, area.y + 188.0);
+            let step = (iw - 52.0) / n as f32;
+            let bars: Vec<Rect> = (0..n).map(|i| { let bh = 62.0 + 34.0 * (i as f32 * 0.9).sin(); rect(area.x + 52.0 + step * i as f32 + step * 0.16, base - bh, step * 0.68, bh) }).collect();
+            self.bones(g, v, area, t.card, if self.table { &[] } else { &bars });
         }
 
         let y = c.y + c.h + 16.0;
@@ -772,12 +950,13 @@ impl Ui {
         self.button(s, g, rect(c.x + c.w - 96.0, c.y + 19.0, 73.0, 30.0), view, label, Act::Limit);
         let mut y = c.y + 59.0;
         if share >= 0.0 {
-            g.fill(rect(x, y + 2.0, w, 8.0), 4.0, t.grid);
             let k = if share >= 1.0 { BAD } else if share >= 0.8 { WARN } else { GOOD };
-            if share > 0.0 { g.fill(rect(x, y + 2.0, (w * share.min(1.0) as f32).max(8.0), 8.0), 4.0, k) }
+            self.bar(s, g, "limit", rect(x, y + 2.0, w, 8.0), share.min(1.0) as f32, t.grid, k);
             y += 20.0;
         }
         g.wrap(s, note, x, y, w, text(13), t.ink2);
+        let v = self.veil("limit note", self.ready());
+        if v > 0.0 { self.bones(g, v, rect(x, c.y + 56.0, w, 24.0 + nh.max(18.0)), t.card, &[rect(x, c.y + 62.0, w, 8.0), rect(x, c.y + 82.0, w * 0.9, 11.0)]) }
         if !self.limit_open { return }
         y += nh + 14.0;
         for (i, (label, unit)) in [("Monthly limit", "GB"), ("Month starts on day", "")].into_iter().enumerate() {
@@ -879,9 +1058,22 @@ impl Ui {
             y += 34.0;
         }
         self.apps = apps;
+        self.row_bones(g, "apps", self.loaded, rect(r.x, r.y, w, r.h), 40.0, 12);
         g.unclip();
         let content = y + self.panels[2].scroll - r.y;
         self.finish_panel(g, 2, r, content);
+    }
+
+    /// Placeholders shaped like the rows of an app list.
+    fn row_bones(&self, g: &Gfx, key: &str, ready: bool, r: Rect, step: f32, most: usize) {
+        let v = self.veil(key, ready);
+        if v <= 0.0 { return }
+        let n = ((r.h / step) as usize).clamp(1, most);
+        for i in 0..n {
+            let q = rect(r.x, r.y + step * i as f32, r.w, step);
+            let tw = r.w - 59.0;
+            self.bones(g, Self::row_veil(v, i, n), q, self.theme().card, &[rect(q.x + 13.0, q.y + 7.0, 26.0, 26.0), rect(q.x + 49.0, q.y + 10.0, tw * [0.5, 0.36, 0.44][i % 3], 11.0), rect(q.x + 49.0 + tw - 46.0, q.y + 10.0, 46.0, 11.0), rect(q.x + 49.0, q.y + 29.0, tw * (1.0 - i as f32 / 16.0), 4.0)]);
+        }
     }
 
     fn app_row(&self, s: &Shared, g: &Gfx, a: &App, row: Rect, top: f64) {
@@ -1012,7 +1204,7 @@ pub mod tests {
         u.load(false);
         u.auto();
         assert_eq!(rx.try_iter().count(), 1);
-        u.receive(Msg::Idle(1));
+        u.receive(Msg::Idle(1, true));
         u.receive(Msg::Snapshot(Snapshot { nets: net(Days::new()), ..Default::default() }));
         assert!(!u.ready()); // a network without any numbers yet
         u.auto();
@@ -1043,6 +1235,46 @@ pub mod tests {
         assert_eq!(t.lines().count(), 8);
         assert!(t.contains(&format!("Day,{},3.00,1.00,4.00", date::iso(date::today()))));
         assert!(!name.contains(['/', ':']));
+    }
+
+    #[test]
+    fn hovering_redraws_only_for_another_bar() {
+        let mut u = ui();
+        u.chart = rect(100.0, 0.0, 300.0, 50.0);
+        u.grid = (rect(100.0, 0.0, 300.0, 100.0), 30, 1);
+        assert_eq!(u.cell((101.0, 5.0)), u.cell((109.0, 40.0)));
+        assert_ne!(u.cell((101.0, 5.0)), u.cell((111.0, 5.0)));
+        assert_eq!(u.cell((101.0, 60.0)), None); // scrolled out of view
+    }
+
+    #[test]
+    fn progress_is_shown_as_it_is() {
+        let mut u = ui();
+        u.load(true);
+        assert!(u.job.as_ref().is_some_and(|j| j.total == 0)); // waiting: nothing claimed yet
+        u.receive(Msg::Progress(2, 5));
+        assert!(u.job.as_ref().is_some_and(|j| (j.done, j.total, j.ended) == (2, 5, 0)));
+        let id = u.latest.load(Ordering::Relaxed);
+        u.receive(Msg::Idle(id, false));
+        assert!(u.job.as_ref().is_some_and(|j| j.ended > 0 && !j.ok));
+        assert!(u.second());
+        u.job.as_mut().unwrap().ended -= 20_000_000;
+        assert!(u.second() && u.job.is_none() && !u.second());
+        u.auto(); // the automatic one stays quiet
+        assert!(u.job.is_none());
+    }
+
+    #[test]
+    fn someone_who_left_is_told_once_everything_is_read() {
+        let mut u = ui();
+        u.load(true);
+        u.left = true;
+        u.receive(Msg::Older(3, 9));
+        assert!(u.left_note().is_none());
+        u.receive(Msg::Idle(u.latest.load(Ordering::Relaxed), true));
+        assert!(u.left_note().is_none() && u.long_wait()); // older history is still being read
+        u.receive(Msg::Older(0, 0));
+        assert!(u.left_note().is_some() && u.left_note().is_none());
     }
 
     #[test]

@@ -44,7 +44,11 @@ pub enum Msg {
     Detail(String, String, Option<Vec<(i64, u64)>>),
     Insights(Insights),
     /// This load has finished, whether or not it worked.
-    Idle(u32),
+    Idle(u32, bool),
+    /// Questions answered by Windows and how many there are for this refresh.
+    Progress(u32, u32),
+    /// The same for older history, read in the background. 0 of 0 when finished.
+    Older(u32, u32),
     /// Blocked apps, and what to say if a change didn't go through.
     Blocked(Option<Blocked>, String),
     /// The newest version on GitHub; None if it couldn't be asked.
@@ -93,10 +97,17 @@ fn less(a: &Sums, b: &Sums) -> Sums {
     a.iter().map(|(k, v)| { let o = b.get(k).copied().unwrap_or_default(); (*k, (v.0.saturating_sub(o.0), v.1.saturating_sub(o.1))) }).filter(|x| total(x.1) > 0).collect()
 }
 
+/// Counts real answers only. `cap` is how far the current network may count.
+struct Steps { done: u32, cap: u32, total: u32 }
+
 pub struct Worker {
     post: Post,
     latest: Arc<AtomicU32>,
     demo: bool,
+    /// Demo with waiting times, to look at the loading states.
+    pub slow: bool,
+    steps: Option<Steps>,
+    older: u32,
     hist: History,
     profiles: HashMap<String, Vec<ConnectionProfile>>,
     /// Networks connected since the last refresh: the only ones whose numbers can have changed.
@@ -119,7 +130,7 @@ impl Worker {
     pub fn new(post: Post, latest: Arc<AtomicU32>, demo: bool, path: Option<PathBuf>, known: Vec<String>) -> Self {
         let mut hist = if demo { demo_history() } else { History::load(path) };
         for k in known { hist.nets.entry(k).or_default(); }
-        Self { post, latest, demo, hist, profiles: HashMap::new(), touched: HashSet::new(), queue: None, skip: HashSet::new(), spans: HashMap::new(), infos: HashMap::new(), recent: VecDeque::new(), away: None, filled: false, saved: 0 }
+        Self { post, latest, demo, slow: false, steps: None, older: 0, hist, profiles: HashMap::new(), touched: HashSet::new(), queue: None, skip: HashSet::new(), spans: HashMap::new(), infos: HashMap::new(), recent: VecDeque::new(), away: None, filled: false, saved: 0 }
     }
 
     fn send(&self, m: Msg) { self.post.send(m) }
@@ -127,7 +138,7 @@ impl Worker {
 
     pub fn run(mut self, cmds: Receiver<Cmd>) {
         unsafe { let _ = RoInitialize(RO_INIT_MULTITHREADED); }
-        self.snapshot(); // what was saved last time, before Windows is asked anything
+        if !self.slow { self.snapshot() } // what was saved last time, before Windows is asked anything
         loop {
             // Older days and networks are read one at a time, only while nothing else is waiting.
             let cmd = if self.queue.is_some() && !self.filled {
@@ -138,8 +149,10 @@ impl Worker {
             match cmd {
                 Some(Cmd::Load { id, from, to, net, refresh, quiet }) => {
                     if id != self.latest.load(Ordering::Relaxed) { continue }
+                    self.steps = (!quiet).then_some(Steps { done: 0, cap: 0, total: 0 });
                     let done = self.load(id, from, to, &net, refresh, quiet);
-                    self.send(Msg::Idle(id));
+                    self.steps = None;
+                    self.send(Msg::Idle(id, done.is_ok()));
                     self.keep(false);
                     match done { Ok(()) => self.done(), Err(e) => self.say(&format!("Windows couldn't read everything: {}", e.message())) }
                 }
@@ -150,7 +163,14 @@ impl Worker {
                 }
                 Some(Cmd::Insights { net, week }) => { let i = self.insights(&net, week); self.send(Msg::Insights(i)) }
                 Some(Cmd::Away(gone)) => self.set_away(gone),
-                None => if self.backfill() { self.keep(false) } else {
+                None => if self.backfill() {
+                    self.older += 1;
+                    let all = self.older + self.left();
+                    if all >= 5 { self.send(Msg::Older(self.older, all)) }
+                    self.keep(false);
+                } else {
+                    self.older = 0;
+                    self.send(Msg::Older(0, 0));
                     self.filled = true;
                     self.spans.clear();
                     self.snapshot();
@@ -162,6 +182,45 @@ impl Worker {
     }
 
     fn done(&self) { self.send(Msg::Status(if self.filled { format!("Updated {}", date::clock()) } else { "Up to date. Saving older history in the background...".into() })) }
+
+    /// One more question answered.
+    fn step(&mut self) {
+        let Some(s) = self.steps.as_mut().filter(|s| s.done < s.cap) else { return };
+        s.done += 1;
+        let m = Msg::Progress(s.done, s.total);
+        self.send(m);
+    }
+    fn expect(&mut self, more: u32, cap: u32) {
+        let Some(s) = self.steps.as_mut() else { return };
+        s.total = s.done + more;
+        s.cap = s.done + cap;
+        if s.total == 0 { return }
+        let m = Msg::Progress(s.done, s.total);
+        self.send(m);
+    }
+
+    /// Questions needed to bring one network up to date.
+    fn plan(&self, net: &str) -> u32 {
+        if !self.profiles.contains_key(net) { return 0 }
+        let Some(n) = self.hist.nets.get(net).filter(|n| n.seen != 0) else { return 3 };
+        let was = n.partial;
+        2 + (was > date::today() - KEEP_DAYS && was < date::today() && n.apps.contains_key(&was)) as u32
+    }
+    /// Questions needed for the app list. A network never read before takes at least one.
+    fn plan_apps(&self, net: &str, from: i64, to: i64) -> u32 {
+        self.targets(net).iter().map(|n| match self.missing(n, from, to).len() as u32 {
+            0 => (self.hist.nets[n].seen == 0 && self.profiles.contains_key(n)) as u32,
+            k if k > 3 => 1,
+            k => k,
+        }).sum()
+    }
+    /// Background questions still to be asked.
+    fn left(&self) -> u32 {
+        let today = date::today();
+        let hours: usize = self.hist.nets.iter().filter(|(n, _)| self.profiles.contains_key(*n)).map(|(n, h)| h.days.range(today + 1 - KEEP_DAYS..).filter(|(d, b)| total(**b) > 0 && !h.hours.contains_key(d) && !self.skip.contains(&(n.clone(), **d, false))).count().div_ceil(14)).sum();
+        let apps: usize = self.hist.nets.keys().map(|n| self.missing(n, 0, today - 1).len()).sum();
+        (hours + apps + self.queue.as_ref().map_or(0, Vec::len)) as u32
+    }
 
     fn keep(&mut self, now: bool) {
         if !now && date::now() - self.saved < 2 * MINUTE { return }
@@ -178,12 +237,14 @@ impl Worker {
     fn load(&mut self, id: u32, from: i64, to: i64, net: &str, refresh: bool, quiet: bool) -> Result<()> {
         let first = self.queue.is_none();
         // Saved numbers go on screen at once; the fresh ones follow.
-        if !refresh && self.complete(net, from, to) { self.show_apps(id, from, to, net)? }
+        if !refresh && !(self.slow && first) && self.complete(net, from, to) { self.show_apps(id, from, to, net)? }
         let done = if first || refresh {
             if !quiet { self.say("Reading today's use...") }
-            self.refresh()
+            self.refresh_for(net, from, to)
         } else { Ok(()) };
         if id != self.latest.load(Ordering::Relaxed) { return Ok(()) }
+        let apps = self.plan_apps(net, from, to);
+        self.expect(apps, apps);
         self.show_apps(id, from, to, net)?;
         done
     }
@@ -201,8 +262,17 @@ impl Worker {
     fn targets(&self, net: &str) -> Vec<String> { self.hist.nets.keys().filter(|n| net.is_empty() || *n == net).cloned().collect() }
 
     /// Reads everything that can have changed since the last time.
-    fn refresh(&mut self) -> Result<()> {
-        if self.demo { self.queue.get_or_insert_with(Vec::new); self.snapshot(); return Ok(()) }
+    fn refresh(&mut self) -> Result<()> { self.refresh_for("", 1, 0) }
+
+    /// `net`, `from` and `to` say which app list comes next, so that it is counted too.
+    fn refresh_for(&mut self, net: &str, from: i64, to: i64) -> Result<()> {
+        if self.demo {
+            let slow = self.slow;
+            self.queue.get_or_insert_with(|| if slow { (0..20).map(|i| format!("Demo {i}")).collect() } else { vec![] });
+            if slow { self.expect(5, 5); for _ in 0..5 { std::thread::sleep(std::time::Duration::from_millis(900)); self.step() } }
+            self.snapshot();
+            return Ok(());
+        }
         let mut map: HashMap<String, Vec<ConnectionProfile>> = HashMap::new();
         for p in NetworkInformation::GetConnectionProfiles()? {
             let Ok(n) = p.ProfileName() else { continue };
@@ -222,7 +292,10 @@ impl Worker {
         let mut list: Vec<String> = self.touched.iter().cloned().collect();
         list.sort_by_key(|n| (Some(n) != on.as_ref(), n.clone()));
         let mut done = Ok(());
-        for n in list {
+        for (i, n) in list.iter().cloned().enumerate() {
+            let mine = self.plan(&n);
+            let rest = mine + list[i + 1..].iter().map(|n| self.plan(n)).sum::<u32>() + if to >= from { self.plan_apps(net, from, to) } else { 0 };
+            self.expect(rest, mine);
             match self.update(&n) { Ok(()) => { self.touched.remove(&n); } Err(e) => done = Err(e) }
             self.snapshot();
         }
@@ -240,13 +313,16 @@ impl Worker {
         let seen = self.hist.nets.get(net).map_or(0, |n| n.seen);
         if seen == 0 {
             self.read_days(net)?;
+            self.step();
             if self.hist.nets.get(net).and_then(|n| n.days.get(&today)).is_some_and(|b| total(*b) > 0) { self.read_hours(net, today, now)? }
         } else { self.read_hours(net, date::day_of(seen).clamp(oldest, today), now)? }
+        self.step();
         let n = self.hist.nets.entry(net.into()).or_default();
         n.seen = now;
         let was = n.partial;
-        if was >= oldest && was < today && n.apps.contains_key(&was) { self.read_apps(net, was)? }
+        if was >= oldest && was < today && n.apps.contains_key(&was) { self.read_apps(net, was)?; self.step() }
         if self.hist.nets[net].days.get(&today).is_some_and(|b| total(*b) > 0) { self.read_apps(net, today)? }
+        self.step();
         self.hist.nets.get_mut(net).unwrap().partial = today;
         Ok(())
     }
@@ -325,12 +401,12 @@ impl Worker {
             // One question for the whole span is much quicker than one for each day.
             let (a, b) = (from.max(date::today() + 1 - KEEP_DAYS), to.min(date::today() - 1));
             let key = (net.to_string(), a, b);
-            if !self.spans.contains_key(&key) { let s = self.ask_apps(net, date::start_of(a), date::start_of(b + 1))?; self.spans.insert(key.clone(), s); }
+            if !self.spans.contains_key(&key) { let s = self.ask_apps(net, date::start_of(a), date::start_of(b + 1))?; self.spans.insert(key.clone(), s); self.step() }
             r = self.spans[&key].clone();
             for (_, x) in self.hist.nets[net].apps.range(from..a) { add_rows(&mut r, x) }
             rest = b + 1;
         } else {
-            for d in gaps { self.read_apps(net, d)? }
+            for d in gaps { self.read_apps(net, d)?; self.step() }
         }
         if rest <= to { if let Some(n) = self.hist.nets.get(net) { for (_, x) in n.apps.range(rest..=to) { add_rows(&mut r, x) } } }
         Ok(r)
@@ -358,6 +434,7 @@ impl Worker {
             if self.read_apps(&n, d).is_err() { self.skip.insert((n, d, true)); }
             return true;
         }
+        if self.slow { std::thread::sleep(std::time::Duration::from_millis(700)) }
         let Some(n) = self.queue.as_mut().and_then(Vec::pop) else {
             self.hist.scanned = today;
             return false;
@@ -709,6 +786,20 @@ mod tests {
         }
         assert_eq!(w.hist.idle[&t], vec![(a, (60, 2))]); // both absences together
         assert_eq!(w.insights("", t).idle[0].use_, (60, 2));
+    }
+
+    #[test]
+    fn progress_counts_answers_and_never_passes_the_total() {
+        let (out, rx) = std::sync::mpsc::channel();
+        let mut w = Worker::new(Post { out, window: 0 }, Default::default(), true, None, vec![]);
+        w.steps = Some(Steps { done: 0, cap: 0, total: 0 });
+        w.step(); // nothing planned, nothing told
+        w.expect(5, 3);
+        for _ in 0..4 { w.step() } // one answer too many for this network
+        w.expect(1, 1); // the first network needed less than planned
+        w.step();
+        let got: Vec<(u32, u32)> = rx.try_iter().filter_map(|m| if let Msg::Progress(a, b) = m { Some((a, b)) } else { None }).collect();
+        assert_eq!(got, [(0, 5), (1, 5), (2, 5), (3, 5), (3, 4), (4, 4)]);
     }
 
     #[test]

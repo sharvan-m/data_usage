@@ -109,6 +109,7 @@ impl Ui {
         g.text(s, &note, c.x + 23.0, c.y + 40.0, c.w - 46.0, text(13), t.ink2, Align::Left);
         let top = list.first().map_or(1.0, |a| total(a.use_).max(1) as f64);
         for (i, a) in list.iter().enumerate() { self.app_row(s, g, a, rect(c.x + 10.0, c.y + 74.0 + 42.0 * i as f32, c.w - 20.0, 40.0), top) }
+        self.row_bones(g, "recent", info.is_some(), rect(c.x + 10.0, c.y + 74.0, c.w - 20.0, 212.0), 42.0, 5);
     }
 
     fn draw_week(&mut self, s: &Shared, g: &Gfx, c: Rect, view: &Rect, info: &Option<Insights>) {
@@ -178,6 +179,7 @@ impl Ui {
         let a = rect(c.x + 63.0, c.y + 72.0, c.w - 86.0, 154.0);
         let (cw, ch) = (a.w / 24.0, 22.0);
         self.chart = a.cut(view);
+        self.grid = (a, 24, 7);
         let over = (self.chart.has(self.mouse) && self.drag.is_none()).then(|| ((((self.mouse.1 - a.y) / ch) as usize).min(6), (((self.mouse.0 - a.x) / cw) as usize).min(23)));
         for (wd, row) in m.iter().enumerate() {
             g.text(s, date::WEEKDAYS[wd], c.x + 23.0, a.y + ch * wd as f32 + 2.0, 36.0, text(12), t.ink, Align::Left);
@@ -289,10 +291,15 @@ impl Ui {
     /// An on/off switch, with the word next to it.
     fn toggle(&mut self, s: &Shared, g: &Gfx, r: Rect, clip: &Rect, act: Act, on: bool) {
         let t = self.theme();
+        let key = format!("{act:?}");
         let hot = self.zone(r, clip, act);
         let p = rect(r.x + r.w - 44.0, r.y + (r.h - 24.0) / 2.0, 44.0, 24.0);
-        g.fill(p, 12.0, if on { GOOD } else if hot { t.ink2 } else { t.base });
-        g.fill(rect(if on { p.x + 23.0 } else { p.x + 3.0 }, p.y + 3.0, 18.0, 18.0), 9.0, WHITE);
+        // The knob is squashed flat and long by its own speed, and round again when it arrives.
+        let (k, v) = self.glide(&key, on as u32 as f32, 20.0, 0.004);
+        let squash = (v.abs() * 1.1).min(8.0);
+        let (kw, kh) = (18.0 + squash, 18.0 - squash * 0.45);
+        g.fill(p, 12.0, mix(if hot { t.ink2 } else { t.base }, ACCENT, k));
+        g.fill(rect(p.x + 3.0 + (p.w - 6.0 - kw) * k, p.y + (p.h - kh) / 2.0, kw, kh), kh / 2.0, WHITE);
         g.text(s, if on { "On" } else { "Off" }, r.x, r.y + (r.h - 17.0) / 2.0, r.w - 53.0, text(13), if on { t.ink } else { t.ink2 }, Align::Right);
     }
 

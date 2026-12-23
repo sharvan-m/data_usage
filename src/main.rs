@@ -4,6 +4,7 @@ mod date;
 mod firewall;
 mod gfx;
 mod history;
+mod motion;
 mod settings;
 mod ui;
 mod update;
@@ -58,6 +59,8 @@ struct State {
     scale: f32,
     grow_from: i64,
     animate: bool,
+    /// Milliseconds between pictures while something moves; 0 at rest.
+    pace: u32,
     theme: Option<bool>,
     tip: String,
     minimized: bool,
@@ -86,6 +89,8 @@ fn counters(adapter: Option<GUID>) -> Option<(u64, u64)> {
     }
 }
 
+/// Set when the next paint is for the sidebar alone, unless FULL is set too.
+static SIDE: AtomicBool = AtomicBool::new(false);
 /// Set when the next paint must cover the whole window, not just the speed card.
 static FULL: AtomicBool = AtomicBool::new(true);
 
@@ -118,10 +123,21 @@ impl State {
             if now.width != w || now.height != t { full = true; hw.Resize(&D2D_SIZE_U { width: w, height: t })? }
             g.rt.SetDpi(96.0 * self.scale, 96.0 * self.scale);
             g.rt.BeginDraw();
-            if full { self.ui.draw(&self.shared, g, w as f32 / self.scale, t as f32 / self.scale) } else { self.ui.draw_speed(&self.shared, g) }
+            let side = SIDE.swap(false, Relaxed) && !full && self.ui.focus.is_none();
+            if full { self.ui.draw(&self.shared, g, w as f32 / self.scale, t as f32 / self.scale) }
+            else if side { self.ui.draw_side_only(&self.shared, g, t as f32 / self.scale) }
+            else { self.ui.draw_speed(&self.shared, g) }
             if g.rt.EndDraw(None, None).is_err() { self.target = None; redraw(h) }
+            if full || side { self.set_pace(h, if self.ui.grow > 0.0 && self.ui.grow < 1.0 { 16 } else { self.ui.motion.borrow().pace() }) }
         }
         Ok(())
+    }
+
+    /// Keeps the picture timer going only while something moves.
+    fn set_pace(&mut self, h: HWND, ms: u32) {
+        if ms == self.pace { return }
+        self.pace = ms;
+        unsafe { if ms == 0 { let _ = KillTimer(Some(h), GROW); } else { SetTimer(Some(h), GROW, ms, None); } }
     }
 
     fn is_dark(&self) -> bool { self.theme.or(self.ui.settings.theme()).unwrap_or_else(windows_is_dark) }
@@ -133,6 +149,7 @@ impl State {
         let list = self.ui.alerts();
         if !list.is_empty() { self.toast(h, "Data limit", &list.join("\n")) }
         if let Some(n) = self.ui.update_due() { self.toast(h, "Data Usage update", &n) }
+        if let Some(n) = self.ui.left_note() { self.toast(h, "Data Usage is ready", &n) }
         if let Some(n) = self.ui.weekly_note() { self.toast(h, "Weekly summary", &n) }
     }
     fn toast(&self, h: HWND, title: &str, text: &str) { if self.test.is_none() { tray(h, NIM_MODIFY, &self.tip, Some((title, text))) } }
@@ -177,7 +194,7 @@ impl State {
     /// Starts the graph animation if a new view was asked for.
     fn after(&mut self, h: HWND) {
         if self.ui.grow == 0.0 && self.ui.ready() {
-            if self.animate { self.grow_from = date::now(); self.ui.grow = 0.001; unsafe { SetTimer(Some(h), GROW, 16, None); } } else { self.ui.grow = 1.0 }
+            if self.animate { self.grow_from = date::now(); self.ui.grow = 0.001 } else { self.ui.grow = 1.0 }
         }
         redraw(h);
     }
@@ -427,6 +444,8 @@ fn ask(st: &mut State, h: HWND, a: Ask) {
             dark_frame(h, st.ui.dark);
             st.sync_mini();
         }
+        // Hidden next to the clock, whatever the closing setting says, until it is opened again.
+        Ask::Leave => { st.ui.left = true; unsafe { let _ = ShowWindowAsync(h, SW_HIDE); } }
         Ask::CheckUpdate => st.check_update(),
         Ask::GetUpdate => unsafe { ShellExecuteW(None, w!("open"), update::PAGE, None, None, SW_SHOWNORMAL); },
         Ask::Block(on, paths) => {
@@ -489,12 +508,14 @@ fn handle(st: &mut State, h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> Option<LRE
         WM_NET => { unsafe { SetTimer(Some(h), NET, 1500, None); } done }
         WM_SHOWWINDOW => {
             // Hidden next to the clock: let go of the picture memory, and catch up when shown again.
+            if wp.0 != 0 { st.ui.left = false }
             if wp.0 == 0 { st.target = None } else if st.ui.settings.refresh() > 0 { st.ui.auto() }
             None
         }
         WM_TIMER => {
             match wp.0 {
                 LIVE => {
+                    if st.ui.second() { redraw(h) }
                     if !st.demo {
                         let c = counters(st.ui.snap.adapter);
                         if let Some(n) = st.ui.tick(c) { st.toast(h, "Hotspot", &n) }
@@ -513,9 +534,11 @@ fn handle(st: &mut State, h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> Option<LRE
                 }
                 NET => { unsafe { let _ = KillTimer(Some(h), NET); } st.ui.check_totals() }
                 GROW => {
-                    st.ui.grow = ((date::now() - st.grow_from) as f32 / 10_000.0 / ui::GROW_MS).max(0.001);
-                    if st.ui.grow >= 1.0 { unsafe { let _ = KillTimer(Some(h), GROW); } }
-                    redraw(h);
+                    let growing = st.ui.grow > 0.0 && st.ui.grow < 1.0;
+                    if growing { st.ui.grow = ((date::now() - st.grow_from) as f32 / 10_000.0 / ui::GROW_MS).clamp(0.001, 1.0) }
+                    if !shown(h) { st.set_pace(h, 0) }
+                    else if !growing && st.ui.focus.is_none() && st.ui.motion.borrow().side_only(date::now()) { SIDE.store(true, Relaxed); unsafe { let _ = InvalidateRect(Some(h), None, false); } }
+                    else { redraw(h) }
                 }
                 TEST => if st.test_step() { unsafe { PostQuitMessage(0) } },
                 _ => {}
@@ -531,7 +554,7 @@ fn handle(st: &mut State, h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> Option<LRE
             }
             let old = st.ui.mouse;
             st.ui.mouse = p;
-            if st.ui.dragging(p.1) || st.ui.hit(old) != st.ui.hit(p) || st.ui.in_chart(p) || st.ui.in_chart(old) { redraw(h) }
+            if st.ui.dragging(p.1) || st.ui.hit(old) != st.ui.hit(p) || st.ui.cell(p) != st.ui.cell(old) { redraw(h) }
             done
         }
         WM_MOUSELEAVE => { st.leaving = false; st.ui.mouse = (-1.0, -1.0); redraw(h); done }
@@ -659,6 +682,7 @@ fn arg(name: &str) -> Option<String> {
 
 fn start() -> Result<()> {
     let demo = std::env::args().any(|a| a == "--demo");
+    let slow = demo && std::env::args().any(|a| a == "--slow");
     let in_tray = std::env::args().any(|a| a == "--tray");
     let test = arg("--test").map(PathBuf::from);
     unsafe {
@@ -696,7 +720,11 @@ fn start() -> Result<()> {
         let main_post = Post { out, window: h.0 as usize };
         let (seen, known, post) = (latest.clone(), settings.networks(), main_post.clone());
         let saved = std::env::current_exe().ok().map(|p| p.with_file_name("history.txt"));
-        std::thread::spawn(move || Worker::new(post, seen, demo, saved, known).run(inbox));
+        std::thread::spawn(move || {
+            let mut w = Worker::new(post, seen, demo, saved, known);
+            w.slow = slow;
+            w.run(inbox)
+        });
         let mut ui = Ui::new(settings, dark, cmds, latest);
         ui.logo = logo(inst);
         ui.startup = !demo && starts_with_windows();
@@ -705,9 +733,10 @@ fn start() -> Result<()> {
         if demo { ui.demo_speeds() }
         let mut animate = BOOL(1);
         let _ = SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some(&mut animate as *mut _ as _), Default::default());
+        ui.motion.borrow_mut().on = animate.as_bool() && test.is_none();
         ui.load(false);
         let hidden = test.is_some();
-        let mut st = State { ui, msgs, shared: Shared::new()?, target: None, scale, grow_from: 0, animate: animate.as_bool(), theme, window: h, post: main_post.clone(), tip: String::new(), minimized: false, mini: None, away: false, minutes: 0, demo, leaving: false, started: date::now(), test: test.map(|t| (t, 0)) };
+        let mut st = State { ui, msgs, shared: Shared::new()?, target: None, scale, grow_from: 0, animate: animate.as_bool(), pace: 0, theme, window: h, post: main_post.clone(), tip: String::new(), minimized: false, mini: None, away: false, minutes: 0, demo, leaving: false, started: date::now(), test: test.map(|t| (t, 0)) };
         st.after(h);
         STATE.with(|s| *s.borrow_mut() = Some(st));
         SetTimer(Some(h), LIVE, 1000, None);

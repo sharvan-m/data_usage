@@ -1,6 +1,7 @@
 //! Thin drawing helpers over Direct2D and DirectWrite.
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::mem::ManuallyDrop;
 use std::sync::Arc;
 use windows::core::{w, Interface, Result, HSTRING};
 use windows::Win32::Foundation::HWND;
@@ -9,7 +10,7 @@ use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Imaging::*;
-use windows_numerics::Vector2;
+use windows_numerics::{Matrix3x2, Vector2};
 
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
 pub struct Rect { pub x: f32, pub y: f32, pub w: f32, pub h: f32 }
@@ -41,6 +42,8 @@ pub struct Shared {
     dw: IDWriteFactory,
     formats: RefCell<HashMap<Font, IDWriteTextFormat>>,
     families: [HSTRING; 3],
+    /// Text already laid out, as most of it is the same in the next picture.
+    laid: RefCell<HashMap<(String, Font, u32, bool), (IDWriteTextLayout, DWRITE_TEXT_METRICS)>>,
 }
 
 impl Shared {
@@ -59,7 +62,7 @@ impl Shared {
                 HSTRING::from("Segoe UI")
             };
             let families = [first(&["Segoe UI Variable Text"]), first(&["Segoe UI Variable Display"]), first(&["Segoe Fluent Icons", "Segoe MDL2 Assets"])];
-            Ok(Self { d2d, dw, formats: Default::default(), families })
+            Ok(Self { d2d, dw, formats: Default::default(), families, laid: Default::default() })
         }
     }
 
@@ -72,6 +75,8 @@ impl Shared {
     }
 
     fn layout(&self, s: &str, f: Font, width: f32, wrap: bool) -> Result<(IDWriteTextLayout, DWRITE_TEXT_METRICS)> {
+        let key = (s.to_string(), f, width.to_bits(), wrap);
+        if let Some(x) = self.laid.borrow().get(&key) { return Ok(x.clone()) }
         let chars: Vec<u16> = s.encode_utf16().collect();
         unsafe {
             let fmt = self.format(f)?;
@@ -83,6 +88,9 @@ impl Shared {
             }
             let mut m = DWRITE_TEXT_METRICS::default();
             l.GetMetrics(&mut m)?;
+            let mut all = self.laid.borrow_mut();
+            if all.len() >= 400 { all.clear() }
+            all.insert(key, (l.clone(), m));
             Ok((l, m))
         }
     }
@@ -162,6 +170,17 @@ impl Gfx {
     }
 
     pub fn clip(&self, r: Rect) { unsafe { self.rt.PushAxisAlignedClip(&r.d2d(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE) } }
+    /// Like `clip`, with round corners. Only undo it if this returned true.
+    pub fn clip_round(&self, s: &Shared, r: Rect, radius: f32) -> bool {
+        unsafe {
+            let Ok(shape) = s.d2d.CreateRoundedRectangleGeometry(&D2D1_ROUNDED_RECT { rect: r.d2d(), radiusX: radius, radiusY: radius }) else { return false };
+            let mut p = D2D1_LAYER_PARAMETERS { contentBounds: r.d2d(), geometricMask: ManuallyDrop::new(shape.cast().ok()), maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, maskTransform: Matrix3x2::identity(), opacity: 1.0, opacityBrush: ManuallyDrop::new(None), layerOptions: D2D1_LAYER_OPTIONS_NONE };
+            self.rt.PushLayer(&p, None);
+            ManuallyDrop::drop(&mut p.geometricMask);
+        }
+        true
+    }
+    pub fn unclip_round(&self) { unsafe { self.rt.PopLayer() } }
     pub fn unclip(&self) { unsafe { self.rt.PopAxisAlignedClip() } }
 
     /// One line, cut with "..." if it is wider than `w`. Returns the drawn width.

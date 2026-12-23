@@ -6,7 +6,7 @@
 
 **See how much internet data your Windows PC uses, by app, by day and by network.**
 
-![Version](https://img.shields.io/badge/version-2.2.0-2370cd)
+![Version](https://img.shields.io/badge/version-2.3.0-2370cd)
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-2370cd)
 ![Built with Rust](https://img.shields.io/badge/built%20with-Rust-e76624)
 
@@ -43,6 +43,9 @@ Data Usage brings the "Data usage" screen from your phone to your PC. It reads t
 - **Longer history:** Windows forgets after about 60 days, Data Usage doesn't
 - **Automatic refresh**, from every 10 seconds to every 5 minutes
 - **Update message** when a new version is on GitHub
+- **Real loading progress:** the Refresh button shows how many questions Windows has answered, never a guess
+- **Leave and get notified:** hide the app during a long read, and a notification tells you when it is finished
+- **Smooth movement** that follows the "Animation effects" setting in Windows and costs nothing at rest
 - **Light and dark** themes, following Windows or your choice
 
 ![Insights](docs/insights.png)
@@ -70,7 +73,7 @@ Measured as working set on one Windows 11 PC, with the same data. Your numbers w
 
 1. Download `DataUsage.exe` from the [latest release](https://github.com/sharvan-m/data_usage/releases/latest).
 2. Put it in a folder of its own that you can write to, such as `C:\Users\you\Apps\DataUsage`.
-3. Open it. The first start reads up to 60 days of history from Windows and finishes that in the background. Later starts show your saved numbers right away.
+3. Open it. The first start reads up to 60 days of history from Windows and finishes that in the background. Later starts show your saved numbers right away. You don't have to wait: choose **Leave and get notified** on the left.
 
 The file isn't signed, so Windows SmartScreen may warn you the first time. You can check the download against the SHA-256 on the release page, or build it yourself.
 
@@ -110,6 +113,7 @@ To block an app, click it and choose **Block internet**. Windows asks for your p
 | Option | Effect |
 |---|---|
 | `--demo` | Show made-up data, for trying it out or taking screenshots |
+| `--demo --slow` | The same, with waiting times to show the loading states |
 | `--period today\|7\|30\|cycle\|last\|all` | Choose the starting period |
 | `--theme light\|dark` | Ignore the Windows theme |
 
@@ -145,6 +149,7 @@ Delete `history.txt` to erase the saved history. If you turn on "Start with Wind
 | [`src/history.rs`](src/history.rs) | The saved history |
 | [`src/firewall.rs`](src/firewall.rs) | Blocks and allows apps in Windows Firewall |
 | [`src/update.rs`](src/update.rs) | Asks GitHub for the newest version |
+| [`src/motion.rs`](src/motion.rs) | Springs for everything that moves |
 | [`src/gfx.rs`](src/gfx.rs) | Drawing helpers for Direct2D and DirectWrite |
 | [`src/date.rs`](src/date.rs) | Local calendar days |
 | [`src/settings.rs`](src/settings.rs) | Saves settings and limits |
