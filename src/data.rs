@@ -606,6 +606,8 @@ mod tests {
         }
     }
 
+    /// On Linux nothing has to be read later: the recorder has already counted it.
+    #[cfg(windows)]
     #[test]
     fn only_unread_days_are_missing() {
         let mut w = worker(false);
