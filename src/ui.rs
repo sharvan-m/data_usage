@@ -750,7 +750,7 @@ impl Ui {
         g.text(s, concat!("Version ", env!("CARGO_PKG_VERSION")), 24.0, h - 28.0, 200.0, text(12), t.ink2, Align::Left);
         self.draw_refresh(s, g, rect(14.0, h - 66.0, 219.0, 30.0), &side);
         let status = match self.settings.refresh() {
-            n if n > 0 && self.status.starts_with("Updated") => format!("{}, refreshes every {}", self.status, if n < 60 { format!("{n} s") } else { format!("{} min", n / 60) }),
+            n if n > 0 && self.status.starts_with("Updated") => format!("{}, every {}", self.status, if n < 60 { format!("{n} s") } else { format!("{} min", n / 60) }),
             _ => self.status.clone(),
         };
         let status = self.older.map_or(status, |(a, b)| format!("Reading older history: {a} of {b} parts"));
@@ -1064,8 +1064,9 @@ impl Ui {
             g.text(s, "\u{e711}", r.x, r.y + 7.0, r.w, symbol(10), if hot { t.ink } else { t.ink2 }, Align::Center);
         }
         let note = if !self.loaded { "Reading..." } else if self.apps.is_empty() { "No app data for this period." } else { "Click an app for details" };
-        g.text(s, note, c.x + 23.0, c.y + 38.0, c.w - 46.0, text(13), t.ink2, Align::Left);
-        let r = rect(c.x + 8.0, c.y + 62.0, c.w - 14.0, c.h - 72.0);
+        // Clear of the search box, whatever the font.
+        g.text(s, note, c.x + 23.0, c.y + 52.0, c.w - 46.0, text(13), t.ink2, Align::Left);
+        let r = rect(c.x + 8.0, c.y + 78.0, c.w - 14.0, c.h - 88.0);
         g.clip(r);
         let mut y = r.y - self.panels[2].scroll;
         let sum: f64 = self.apps.iter().map(|a| total(a.use_) as f64).sum();
