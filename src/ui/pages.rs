@@ -250,8 +250,8 @@ impl Ui {
                 (file.to_string(), p.clone(), vec![(BUTTON.to_string() + "Allow internet", Act::Unblock(p.clone()), false)])
             }).collect() }),
             ("Updates", vec![
-                row("Tell me about new versions", "Asks GitHub once a day. Nothing about you or your usage is sent.", flag("updates", true)),
-                row(&format!("Version {}", update::MINE), if self.update_note.is_empty() { "Not checked yet" } else { &self.update_note }, vec![if self.update.is_some() { (BUTTON.to_string() + "Get it", Act::GetUpdate, false) } else { (BUTTON.to_string() + "Check now", Act::CheckUpdate, false) }]),
+                row("Download updates automatically", "Asks GitHub once a day. Nothing about you or your usage is sent.", flag("updates", true)),
+                row(&format!("Version {}", update::MINE), if self.update_note.is_empty() { "Not checked yet" } else { &self.update_note }, match self.update_button() { Some((l, a)) => vec![(BUTTON.to_string() + if a == Act::Restart { &l } else { "Get it" }, a, false)], None if self.update.is_some() => vec![], None => vec![(BUTTON.to_string() + "Check now", Act::CheckUpdate, false)] }),
             ]),
             ("Saved history", vec![row("Kept on this PC only", &since, vec![(BUTTON.to_string() + "Open folder", Act::Folder, false)])]),
         ];

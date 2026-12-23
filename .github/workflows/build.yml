@@ -34,6 +34,14 @@ jobs:
         run: |
           sudo apt-get install -qy ./dist/*.deb
           packaging/smoke.sh /usr/bin/data-usage pictures
+      - name: Let an older version update itself
+        run: |
+          mkdir old
+          sed -i '0,/^version = .*/s//version = "2.3.9"/' Cargo.toml
+          cargo build --release --target ${{ matrix.target }}
+          cp target/${{ matrix.target }}/release/DataUsage old/data-usage
+          git checkout Cargo.toml Cargo.lock
+          packaging/update_test.sh old/data-usage ${{ matrix.arch }}
       - uses: actions/upload-artifact@v4
         if: always()
         with: { name: "pictures-${{ matrix.arch }}", path: pictures, if-no-files-found: ignore }
@@ -63,6 +71,12 @@ jobs:
           target/${{ matrix.target }}/release/DataUsage.exe --demo --theme dark --test pictures
           test -s pictures/insights.png
           cp target/${{ matrix.target }}/release/DataUsage.exe dist/${{ matrix.name }}
+      - name: Let an older version update itself
+        run: |
+          sed -i '0,/^version = .*/s//version = "2.3.9"/' Cargo.toml
+          cargo build --release --target ${{ matrix.target }}
+          git checkout Cargo.toml Cargo.lock
+          python packaging/update_test.py target/${{ matrix.target }}/release/DataUsage.exe
       - uses: actions/upload-artifact@v4
         with: { name: "pictures-${{ matrix.target }}", path: pictures }
       - uses: actions/upload-artifact@v4

@@ -36,6 +36,9 @@ const TEST: usize = 4;
 const TOTALS: usize = 5;
 const NET: usize = 6;
 const WM_NET: u32 = WM_APP + 4;
+const WM_RESTART: u32 = WM_APP + 5;
+/// Open the new version once this one's window is gone.
+static RESTART: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 const WM_EXPORT: u32 = WM_APP + 2;
 const WM_TRAY: u32 = WM_APP + 3;
 /// Sent by Windows when the taskbar restarts and has lost our icon.
@@ -146,10 +149,10 @@ impl State {
     }
     fn toast(&self, h: HWND, title: &str, text: &str) { if self.test.is_none() { tray(h, NIM_MODIFY, &self.tip, Some((title, text))) } }
 
-    /// Asks GitHub for the newest version, on its own thread.
+    /// Asks GitHub for the newest version and downloads it, on its own thread.
     fn check_update(&self) {
         let post = self.post.clone();
-        std::thread::spawn(move || post.send(Msg::Update(update::latest())));
+        std::thread::spawn(move || update::check(|n| post.send(Msg::Update(n))));
     }
 
     /// Opens or closes the mini speed window to match the setting.
@@ -439,6 +442,7 @@ fn ask(st: &mut State, h: HWND, a: Ask) {
         // Hidden next to the clock, whatever the closing setting says, until it is opened again.
         Ask::Leave => { st.ui.left = true; unsafe { let _ = ShowWindowAsync(h, SW_HIDE); } }
         Ask::CheckUpdate => st.check_update(),
+        Ask::Restart => { let post = st.post.clone(); std::thread::spawn(move || post.send(Msg::Update(update::install()))); }
         Ask::GetUpdate => unsafe { ShellExecuteW(None, w!("open"), &HSTRING::from(update::PAGE), None, None, SW_SHOWNORMAL); },
         Ask::Block(on, paths) => {
             let post = st.post.clone();
@@ -485,6 +489,7 @@ fn handle(st: &mut State, h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> Option<LRE
         WM_DATA => {
             while let Ok(x) = st.msgs.try_recv() { st.ui.receive(x) }
             if st.ui.export_due() { ask(st, h, Ask::Export) }
+            if st.ui.restart { unsafe { let _ = PostMessageW(Some(h), WM_RESTART, WPARAM(0), LPARAM(0)); } }
             st.notify(h);
             st.after(h);
             done
@@ -648,6 +653,7 @@ extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 if keep { let _ = ShowWindow(h, SW_HIDE); } else { let _ = DestroyWindow(h); }
                 return LRESULT(0);
             }
+            WM_RESTART => { RESTART.store(true, Relaxed); let _ = DestroyWindow(h); return LRESULT(0) }
             WM_TRAY => {
                 match lp.0 as u32 { WM_LBUTTONUP | NIN_BALLOONUSERCLICK => show(h), WM_RBUTTONUP => menu(h), _ => {} }
                 return LRESULT(0);
@@ -740,7 +746,9 @@ fn start() -> Result<()> {
                 let look = STATE.with(|s| s.borrow().as_ref().is_some_and(|s| s.ui.settings.on("updates", true)));
                 std::thread::spawn(move || {
                     if let Ok(b) = firewall::list() { main_post.send(Msg::Blocked(Some(b), String::new())) }
-                    if look { if let Some(v) = update::latest() { main_post.send(Msg::Update(Some(v))) } }
+                    update::tidy();
+                    // Being offline at the start is nothing to report.
+                    if look { update::check(|n| if n != update::News::Unreachable { main_post.send(Msg::Update(n)) }) }
                 });
                 let to = h.0 as isize;
                 // Kept for as long as the app runs; dropping it would stop the messages.
@@ -771,7 +779,9 @@ pub fn main() {
         let ok = match args.get(1).map(String::as_str) { Some("block") => firewall::change(true, &args[2..]), Some("allow") => firewall::change(false, &args[2..]), _ => Err(E_INVALIDARG.into()) };
         std::process::exit(ok.map_or_else(|e| e.code().0, |_| 0));
     }
-    if let Err(e) = start() {
+    let mut done = start();
+    if RESTART.load(Relaxed) { done = update::restart().map_err(|e| e.into()) }
+    if let Err(e) = done {
         unsafe { MessageBoxW(None, &HSTRING::from(format!("Data Usage couldn't start: {}", e.message())), w!("Data Usage"), MB_ICONERROR); }
     }
 }

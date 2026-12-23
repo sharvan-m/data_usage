@@ -171,7 +171,7 @@ impl State {
         if let Some(n) = self.ui.weekly_note() { os::notify("Weekly summary", &n) }
     }
 
-    fn check_update(&self) { let post = self.post.clone(); std::thread::spawn(move || post.send(Msg::Update(update::latest()))); }
+    fn check_update(&self) { let post = self.post.clone(); std::thread::spawn(move || update::check(|n| post.send(Msg::Update(n)))); }
 
     fn ask(&mut self, a: Ask) {
         match a {
@@ -179,6 +179,7 @@ impl State {
             Ask::Changed => { self.system_dark = system_dark(); self.recolor() }
             Ask::Leave => { self.ui.left = true; self.hide() }
             Ask::CheckUpdate => self.check_update(),
+            Ask::Restart => { let post = self.post.clone(); std::thread::spawn(move || post.send(Msg::Update(update::install()))); }
             Ask::GetUpdate => { let _ = os::launch(Command::new("xdg-open").arg(update::PAGE)); }
             Ask::Folder => { let _ = os::launch(Command::new("xdg-open").arg(os::folder())); }
             Ask::Startup => {
@@ -322,6 +323,7 @@ impl State {
                 unsafe { libc::read(bell, &mut v as *mut u64 as _, 8); }
                 while let Ok(x) = self.msgs.try_recv() { self.ui.receive(x) }
                 if self.ui.export_due() { self.ask(Ask::Export) }
+                if self.ui.restart { return Ok(()) }
                 self.notes();
                 self.after();
             }
@@ -433,7 +435,7 @@ fn start() -> Result<(), Fail> {
     ui.motion.borrow_mut().on = animate;
     ui.load(false);
     if let Some(d) = shots { return test(ui, msgs, &d) }
-    if !demo && ui.settings.on("updates", true) { let post = post.clone(); std::thread::spawn(move || if let Some(v) = update::latest() { post.send(Msg::Update(Some(v))) }); }
+    if !demo && ui.settings.on("updates", true) { let post = post.clone(); std::thread::spawn(move || update::check(|n| if n != update::News::Unreachable { post.send(Msg::Update(n)) })); }
 
     let (c, n) = x11rb::connect(None).map_err(|e| format!("No screen found ({e}). Data Usage needs a desktop with X11 or XWayland."))?;
     let screen = c.setup().roots[n].clone();
@@ -476,6 +478,11 @@ fn start() -> Result<(), Fail> {
     st.point_at(0);
     st.after();
     let r = st.run(bell, door);
+    if st.ui.restart {
+        // The window goes first, so the new one doesn't take it for a second copy.
+        drop(st);
+        return Ok(update::restart()?);
+    }
     if !demo && !st.ui.settings.on("tray", true) { let _ = os::tell("recorder", b'q'); }
     r
 }

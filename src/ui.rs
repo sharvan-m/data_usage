@@ -3,7 +3,7 @@ mod pages;
 use crate::data::{total, App, Bytes, Cmd, Days, Insights, Msg, Snapshot};
 use crate::date;
 use crate::firewall::{blockable, Blocked};
-use crate::update;
+use crate::update::{self, News};
 use crate::gfx::{bold, rect, symbol, text, title, Align, Font, Gfx, Rect, Shared};
 use crate::motion::{fade, mix, Motion};
 use crate::settings::Settings;
@@ -37,10 +37,14 @@ pub enum Period { Today, Week, Month, Cycle, Last, All }
 pub enum Page { Overview, Insights, Settings }
 
 #[derive(Clone, PartialEq, Debug)]
-pub enum Act { Period(Period), Net(String), Table, Limit, Field(usize), Save, App(String), Refresh, WinSettings, Page(Page), Week(i64), StartDay(i32), Hotspot(&'static str), Folder, Set(&'static str, &'static str), Startup, Toggle(&'static str, bool), Export, ClearSearch, Leave, Block(String, bool), Unblock(String), CheckUpdate, GetUpdate, Min, Max, Close }
+pub enum Act { Period(Period), Net(String), Table, Limit, Field(usize), Save, App(String), Refresh, WinSettings, Page(Page), Week(i64), StartDay(i32), Hotspot(&'static str), Folder, Set(&'static str, &'static str), Startup, Toggle(&'static str, bool), Export, ClearSearch, Leave, Block(String, bool), Unblock(String), CheckUpdate, GetUpdate, Restart, Min, Max, Close }
 
 /// Things only the window itself can do.
-pub enum Ask { Nothing, WinSettings, Changed, Startup, Export, Leave, Folder, Block(bool, Vec<String>), CheckUpdate, GetUpdate, Min, Max, Close }
+pub enum Ask { Nothing, WinSettings, Changed, Startup, Export, Leave, Folder, Block(bool, Vec<String>), CheckUpdate, GetUpdate, Restart, Min, Max, Close }
+
+/// How far a new version is: only `Ready` and `ByHand` need a person.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Stage { Loading, Ready, ByHand, Installing }
 
 /// A refresh someone is waiting for. `ended` is when it finished, 0 before that.
 struct Job { done: u32, total: u32, ok: bool, since: i64, ended: i64 }
@@ -67,7 +71,9 @@ pub struct Ui {
     pub blocked: Option<Blocked>,
     /// What happened to the last block or unblock.
     block_note: String,
-    update: Option<String>,
+    update: Option<(String, Stage)>,
+    /// A new version is in place: close, and open that one.
+    pub restart: bool,
     pub update_note: String,
     export_waits: bool,
     pub motion: RefCell<Motion>,
@@ -143,7 +149,7 @@ impl Ui {
     pub fn new(settings: Settings, dark: bool, cmds: Sender<Cmd>, latest: Arc<AtomicU32>) -> Self {
         Self {
             settings, dark, maximized: false, period: Period::Month, net: String::new(), snap: Default::default(), apps: vec![], loaded: false, grow: 1.0, logo: None,
-            fields: Default::default(), help: String::new(), focus: None, blocked: None, block_note: String::new(), update: None, update_note: String::new(), export_waits: false, motion: Default::default(), job: None, older: None, left: false, asked: date::now(), startup: false, hotkey: true, search: String::new(), page: Page::Overview, week: date::monday(date::today()) - 7, insights: None, session: None, loading: false, status: "Reading from Windows...".into(), table: false, limit_open: false, typing: None, caret: 0, blink: 530, active: false,
+            fields: Default::default(), help: String::new(), focus: None, blocked: None, block_note: String::new(), update: None, restart: false, update_note: String::new(), export_waits: false, motion: Default::default(), job: None, older: None, left: false, asked: date::now(), startup: false, hotkey: true, search: String::new(), page: Page::Overview, week: date::monday(date::today()) - 7, insights: None, session: None, loading: false, status: "Reading from Windows...".into(), table: false, limit_open: false, typing: None, caret: 0, blink: 530, active: false,
             open: None, detail: None, speeds: Default::default(), counters: None, mouse: (-1.0, -1.0), zones: vec![], panels: Default::default(), chart: Rect::default(), grid: Default::default(), live: Default::default(), drag: None, cmds, latest,
         }
     }
@@ -224,11 +230,15 @@ impl Ui {
             Msg::Older(done, total) => self.older = (total > 0).then_some((done, total)),
             Msg::Detail(app, net, d) => self.detail = Some((app, net, d)),
             Msg::Blocked(b, note) => { if b.is_some() { self.blocked = b } self.block_note = note }
-            Msg::Update(None) => self.update_note = "Couldn't reach GitHub. Check your connection and try again.".into(),
-            Msg::Update(Some(v)) => {
-                self.update_note = if update::newer(&v) { format!("Version {v} is available.") } else { "You have the latest version.".into() };
-                self.update = Some(v).filter(|v| update::newer(v));
-            }
+            Msg::Update(n) => match n {
+                News::Unreachable => self.update_note = "Couldn't reach GitHub. Check your connection and try again.".into(),
+                News::Latest => { self.update_note = "You have the latest version.".into(); self.update = None }
+                News::Loading(v) => { self.update_note = format!("Downloading version {v}..."); self.update = Some((v, Stage::Loading)) }
+                News::Ready(v) => { self.update_note = format!("Version {v} is downloaded and ready."); self.update = Some((v, Stage::Ready)) }
+                News::ByHand(v) => { self.update_note = format!("Version {v} is available, but the app couldn't download it for you."); self.update = Some((v, Stage::ByHand)) }
+                News::Undone(why) => { if let Some(u) = &mut self.update { u.1 = Stage::Ready } self.status = why.clone(); self.update_note = why }
+                News::Installed => self.restart = true,
+            },
         }
     }
 
@@ -363,10 +373,19 @@ impl Ui {
 
     /// A new version nobody has been told about yet.
     pub fn update_due(&mut self) -> Option<String> {
-        let v = self.update.clone()?;
+        let (v, stage) = self.update.clone().filter(|u| matches!(u.1, Stage::Ready | Stage::ByHand))?;
         if self.settings.get("updateTold") == Some(v.as_str()) { return None }
         let _ = self.settings.set("updateTold", Some(v.clone()));
-        Some(format!("Version {v} is available. Open the app to get it."))
+        Some(if stage == Stage::Ready { format!("Version {v} is ready. Choose \"Restart to update\" in the app.") } else { format!("Version {v} is available. Open the app to get it.") })
+    }
+
+    /// The button for a new version, once there is something to do.
+    fn update_button(&self) -> Option<(String, Act)> {
+        match self.update.as_ref()? {
+            (_, Stage::Ready) => Some(("Restart to update".into(), Act::Restart)),
+            (v, Stage::ByHand) => Some((format!("Get version {v}"), Act::GetUpdate)),
+            _ => None,
+        }
     }
 
     /// How much of an app is blocked: None if it can't be blocked here at all.
@@ -509,6 +528,11 @@ impl Ui {
             Act::Unblock(p) => { self.block_note = "Waiting for your permission in Windows...".into(); return Ask::Block(false, vec![p]) }
             Act::CheckUpdate => { self.update_note = "Asking GitHub...".into(); return Ask::CheckUpdate }
             Act::GetUpdate => return Ask::GetUpdate,
+            Act::Restart => if let Some(u) = self.update.as_mut().filter(|u| u.1 == Stage::Ready) {
+                u.1 = Stage::Installing;
+                self.update_note = "Updating...".into();
+                return Ask::Restart;
+            }
             Act::WinSettings => return Ask::WinSettings,
             Act::Min => return Ask::Min,
             Act::Max => return Ask::Max,
@@ -602,7 +626,7 @@ impl Ui {
     #[allow(clippy::too_many_arguments)]
     fn button(&mut self, s: &Shared, g: &Gfx, r: Rect, clip: &Rect, label: &str, act: Act) {
         let t = self.theme();
-        let main = matches!(act, Act::Save | Act::GetUpdate);
+        let main = matches!(act, Act::Save | Act::GetUpdate | Act::Restart);
         let hot = self.zone(r, clip, act);
         g.fill(r, 8.0, if main { ACCENT } else if hot { t.base } else { t.grid });
         if !main { g.outline(r, 8.0, 1.0, t.base) }
@@ -764,9 +788,9 @@ impl Ui {
             sh += 40.0;
             self.button(s, g, rect(14.0, h - 76.0 - sh, 219.0, 30.0), &side, "Leave and get notified", Act::Leave);
         }
-        if let Some(v) = self.update.clone() {
+        if let Some((label, act)) = self.update_button() {
             sh += 40.0;
-            self.button(s, g, rect(14.0, h - 76.0 - sh, 219.0, 30.0), &side, &format!("Get version {v}"), Act::GetUpdate);
+            self.button(s, g, rect(14.0, h - 76.0 - sh, 219.0, 30.0), &side, &label, act);
         }
 
         let r = rect(14.0, 208.0, 226.0, (h - 90.0 - sh - 208.0).max(40.0));
@@ -1210,6 +1234,7 @@ pub mod tests {
         for (name, act, scale) in [("main", None, 1.0), ("detail", Some(Act::App(u.apps[1].name.clone())), 1.25), ("insights", Some(Act::Page(Page::Insights)), 1.0), ("settings", Some(Act::Page(Page::Settings)), 1.0)] {
             if let Some(a) = act { u.run(a); }
             wait(&mut u);
+            if name == "insights" { u.receive(Msg::Update(News::Ready("9.0.0".into()))) }
             (u.grow, u.dark) = (1.0, name != "settings");
             u.mouse = if name == "detail" { (560.0, 420.0) } else { (-1.0, -1.0) };
             let g = Gfx::new((1220.0 * scale) as u32, (800.0 * scale) as u32, scale).unwrap();
@@ -1404,10 +1429,22 @@ pub mod tests {
     #[test]
     fn an_update_is_told_once() {
         let mut u = ui();
-        u.receive(Msg::Update(Some("99.0.0".into())));
-        assert!(u.update_due().is_some() && u.update_due().is_none() && u.update.is_some());
-        u.receive(Msg::Update(Some("1.0.0".into())));
-        assert!(u.update.is_none());
+        u.receive(Msg::Update(News::Loading("99.0.0".into())));
+        assert!(u.update_due().is_none() && u.update_button().is_none());
+        u.receive(Msg::Update(News::Ready("99.0.0".into())));
+        assert!(u.update_due().is_some() && u.update_due().is_none());
+        // Offline later on, the downloaded version can still be installed.
+        u.receive(Msg::Update(News::Unreachable));
+        assert_eq!(u.update_button().unwrap().1, Act::Restart);
+        assert!(matches!(u.run(Act::Restart), Ask::Restart) && matches!(u.run(Act::Restart), Ask::Nothing) && u.update_button().is_none());
+        u.receive(Msg::Update(News::Undone("no".into())));
+        assert!(u.update_button().is_some() && !u.restart);
+        u.receive(Msg::Update(News::Installed));
+        assert!(u.restart);
+        u.receive(Msg::Update(News::ByHand("99.0.1".into())));
+        assert_eq!(u.update_button().unwrap().1, Act::GetUpdate);
+        u.receive(Msg::Update(News::Latest));
+        assert!(u.update_button().is_none());
     }
 
     #[test]

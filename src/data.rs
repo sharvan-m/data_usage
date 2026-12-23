@@ -41,8 +41,8 @@ pub enum Msg {
     Older(u32, u32),
     /// Blocked apps, and what to say if a change didn't go through.
     Blocked(Option<Blocked>, String),
-    /// The newest version on GitHub; None if it couldn't be asked.
-    Update(Option<String>),
+    /// About new versions on GitHub.
+    Update(crate::update::News),
 }
 
 /// Hands a message to the window from any thread.

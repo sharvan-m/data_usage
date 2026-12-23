@@ -6,7 +6,7 @@
 
 **See how much internet data your PC uses, by app, by day and by network.**
 
-![Version](https://img.shields.io/badge/version-2.4.0-2370cd)
+![Version](https://img.shields.io/badge/version-2.5.0-2370cd)
 ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-2370cd)
 [![Build](https://github.com/sharvan-m/data_usage/actions/workflows/build.yml/badge.svg)](https://github.com/sharvan-m/data_usage/actions/workflows/build.yml)
 ![Built with Rust](https://img.shields.io/badge/built%20with-Rust-e76624)
@@ -53,7 +53,7 @@ The Linux and ARM versions are new. If something doesn't work, please [open an i
 - **Notifications** at 80% and 100% of a limit, and a summary of each finished week
 - **Longer history:** Windows forgets after about 60 days, Data Usage doesn't
 - **Automatic refresh**, from every 10 seconds to every 5 minutes
-- **Update message** when a new version is on GitHub
+- **Updates itself:** new versions download in the background, and one click on **Restart to update** installs them
 - **Real loading progress:** the Refresh button shows how many questions the system has answered, never a guess
 - **Leave and get notified:** hide the app during a long read, and a notification tells you when it is finished
 - **Smooth movement** that follows the animation setting of your system and costs nothing at rest
@@ -110,7 +110,15 @@ cd data-usage-*
 
 Then open **Data Usage** from your apps menu. The first time you open it, it starts the recorder, which keeps counting after you close the window. Turn on **Record from sign-in** in Settings so it also runs after a restart.
 
-It works on X11, and on Wayland through XWayland, which nearly every desktop includes. `curl`, `notify-send`, `xdg-open` and `zenity` or `kdialog` are used if they are there: for the update check, notifications, opening the folder, and choosing where to save.
+It works on X11, and on Wayland through XWayland, which nearly every desktop includes. `curl`, `notify-send`, `xdg-open` and `zenity` or `kdialog` are used if they are there: for updates, notifications, opening the folder, and choosing where to save.
+
+## Updates
+
+Data Usage looks for a new version when it starts and once a day, and downloads it in the background. When it is ready, **Restart to update** appears at the bottom left. Click it, and the app closes, replaces itself and opens again. Your settings and history stay as they are.
+
+A download is only used if its SHA-256 is the one GitHub lists for that file. On Linux, the `.deb` version asks for your password, because it is installed for everyone on the PC. If the app can't replace itself, for example in a folder you can't write to, it offers the download page instead.
+
+Versions before 2.5.0 can't do this yet, so update those by hand once.
 
 ## Build from source
 
@@ -123,7 +131,7 @@ cargo build --release
 .\target\release\DataUsage.exe
 ```
 
-The result is a single `DataUsage.exe` of about 0.7 MB that needs nothing else installed.
+The result is a single `DataUsage.exe` of about 0.8 MB that needs nothing else installed.
 
 If the build fails with `LNK1104: cannot open file`, the folder path is probably too long. Clone into a shorter one, such as `C:\src`.
 
@@ -159,7 +167,7 @@ To block an app on Windows, click it and choose **Block internet**. Windows asks
 
 ## Privacy
 
-Your usage never leaves your PC. Data Usage reads the totals from your system and shows them on your screen. The only internet connection it makes is to GitHub, when it starts and once a day, to ask for the newest version number. You can turn that off in Settings. It writes two files, next to the exe on Windows and in `~/.local/share/data-usage` on Linux:
+Your usage never leaves your PC. Data Usage reads the totals from your system and shows them on your screen. The only internet connection it makes is to GitHub, when it starts and once a day, to look for a new version and download it. You can turn that off in Settings. It writes two files, next to the exe on Windows and in `~/.local/share/data-usage` on Linux:
 
 - `settings.txt`: your settings and limits
 - `history.txt`: the saved history, including the names of apps and networks you have used
@@ -201,7 +209,7 @@ Delete `history.txt` to erase the saved history. If you turn on "Start with Wind
 | [`src/data.rs`](src/data.rs) | Collects usage on its own thread |
 | [`src/history.rs`](src/history.rs) | The saved history |
 | [`src/firewall.rs`](src/firewall.rs) | Blocks and allows apps in Windows Firewall |
-| [`src/update.rs`](src/update.rs) | Asks GitHub for the newest version |
+| [`src/update.rs`](src/update.rs) | Finds, downloads and installs new versions |
 | [`src/motion.rs`](src/motion.rs) | Springs for everything that moves |
 | [`src/gfx/d2d.rs`](src/gfx/d2d.rs), [`soft.rs`](src/gfx/soft.rs) | Drawing on Windows and on Linux |
 | [`src/date.rs`](src/date.rs) | Local calendar days |
@@ -211,7 +219,7 @@ On Windows, usage comes from the [`ConnectionProfile`](https://learn.microsoft.c
 
 On Linux, the recorder reads the counters of the network adapter every two seconds, and asks the kernel (`sock_diag`) how much each connection moved and which program holds it. This needs no administrator rights.
 
-Run the tests with `cargo test`. Add `-- --include-ignored` for the one that asks GitHub.
+Run the tests with `cargo test`. Add `-- --include-ignored` for the one that asks GitHub. [`packaging/`](packaging) also has tests that let an older version update itself.
 
 ## Contributing
 
