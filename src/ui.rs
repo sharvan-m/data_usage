@@ -13,11 +13,12 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
 
+const LINUX: bool = cfg!(target_os = "linux");
 const GB: f64 = 1073741824.0;
 const MB: f64 = 1048576.0;
 /// `typing` value for the app search box; 0 and 1 are the limit form.
 pub const SEARCH: usize = 2;
-const SIDE: f32 = 248.0;
+pub const SIDE: f32 = 248.0;
 pub const CAPTION: f32 = 36.0;
 pub const GROW_MS: f32 = 350.0;
 
@@ -276,7 +277,7 @@ impl Ui {
         if !self.left || self.loading || self.older.is_some() || self.job.as_ref().is_some_and(|j| j.ended == 0) { return None }
         self.left = false;
         let today = sz(total(self.sum("", date::today(), i64::MAX)));
-        Some(if self.job.as_ref().is_some_and(|j| !j.ok) { "Finished, but Windows couldn't read everything. Click to open.".into() } else { format!("Everything has been read. Today: {today}. Click to open.") })
+        Some(if self.job.as_ref().is_some_and(|j| !j.ok) { "Finished, but not everything could be read. Click to open.".into() } else { format!("Everything has been read. Today: {today}. Click to open.") })
     }
 
     // ---- movement ----
@@ -1188,6 +1189,39 @@ pub mod tests {
         assert_eq!((u.settings.limit(""), u.settings.cycle_day()), (50.0, 28));
     }
 
+    /// Pictures of every page with the Linux drawing: `RUSTFLAGS="--cfg soft" SHOTS=<folder> cargo test soft`
+    #[cfg(soft)]
+    #[test]
+    fn soft_pictures() {
+        let dir = std::path::PathBuf::from(std::env::var("SHOTS").expect("SHOTS is the folder for the pictures"));
+        let (out, msgs) = std::sync::mpsc::channel();
+        let (cmds, inbox) = std::sync::mpsc::channel();
+        let latest: Arc<AtomicU32> = Default::default();
+        let seen = latest.clone();
+        std::thread::spawn(move || crate::data::Worker::new(crate::data::Post { out, window: 0 }, seen, true, None, vec![]).run(inbox));
+        let mut u = Ui::new(Settings::load(None), true, cmds, latest);
+        let _ = u.settings.set("limit:", Some("120".into()));
+        u.demo_speeds();
+        u.load(false);
+        let wait = |u: &mut Ui| while let Ok(m) = msgs.recv_timeout(std::time::Duration::from_millis(400)) { u.receive(m) };
+        wait(&mut u);
+        let s = Shared::new(None);
+        for (name, act, scale) in [("main", None, 1.0), ("detail", Some(Act::App(u.apps[1].name.clone())), 1.25), ("insights", Some(Act::Page(Page::Insights)), 1.0), ("settings", Some(Act::Page(Page::Settings)), 1.0)] {
+            if let Some(a) = act { u.run(a); }
+            wait(&mut u);
+            (u.grow, u.dark) = (1.0, name != "settings");
+            u.mouse = if name == "detail" { (560.0, 420.0) } else { (-1.0, -1.0) };
+            let g = Gfx::new((1220.0 * scale) as u32, (800.0 * scale) as u32, scale).unwrap();
+            let t = std::time::Instant::now();
+            u.draw(&s, &g, 1220.0, 800.0);
+            let first = t.elapsed();
+            for _ in 0..10 { u.draw(&s, &g, 1220.0, 800.0) }
+            println!("{name}: first {first:?}, then {:?}", (t.elapsed() - first) / 10);
+            g.save(&dir.join(format!("{name}.png"))).unwrap();
+        }
+    }
+
+    #[cfg(all(windows, not(soft)))]
     #[test]
     fn draws_at_any_size() {
         use windows::Win32::Graphics::Imaging::*;
@@ -1355,6 +1389,7 @@ pub mod tests {
         assert!(u.export_due() && !u.export_due() && matches!(u.run(Act::Export), Ask::Export));
     }
 
+    #[cfg(windows)]
     #[test]
     fn blocking_covers_every_version_but_not_windows() {
         let mut u = ui();

@@ -1,29 +1,19 @@
 //! Reads data use from Windows on its own thread, and works out app names and icons. Nothing leaves the PC.
 use crate::date;
 use crate::firewall::Blocked;
+use crate::os::{self, Adapter, Profile, Result};
 use crate::history::{add_rows, print, History, Hours, Rows};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::sync::Arc;
-use windows::core::{Interface, Result, GUID, HSTRING, PCWSTR};
-use windows::Foundation::DateTime;
-use windows::Management::Deployment::PackageManager;
-use windows::Networking::Connectivity::*;
-use windows::Win32::Foundation::{GENERIC_READ, HWND, LPARAM, WPARAM};
-use windows::Win32::Graphics::Imaging::*;
-use windows::Win32::Storage::FileSystem::*;
-use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
-use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED};
-use windows::Win32::UI::WindowsAndMessaging::*;
 
 pub type Bytes = (u64, u64); // downloaded, uploaded
 pub type Days = BTreeMap<i64, Bytes>;
 const KEEP_DAYS: i64 = 60; // Windows keeps about 60 days
 pub const RECENT_MIN: i64 = 10; // "just used" looks this many minutes back
 pub const ICON: u32 = 48;
-pub const WM_DATA: u32 = WM_APP + 1;
 const MINUTE: i64 = 600_000_000;
 
 pub enum Cmd {
@@ -61,7 +51,7 @@ pub struct Post { pub out: Sender<Msg>, pub window: usize }
 impl Post {
     pub fn send(&self, m: Msg) {
         let _ = self.out.send(m);
-        unsafe { let _ = PostMessageW(Some(HWND(self.window as *mut _)), WM_DATA, WPARAM(0), LPARAM(0)); }
+        os::wake(self.window);
     }
 }
 
@@ -69,7 +59,7 @@ impl Post {
 pub struct Snapshot {
     pub nets: Vec<(String, Arc<Days>, Arc<Hours>)>,
     pub current: Option<String>,
-    pub adapter: Option<GUID>,
+    pub adapter: Option<Adapter>,
     pub metered: bool,
 }
 
@@ -88,7 +78,7 @@ pub struct App {
 }
 
 #[derive(Clone)]
-pub struct Info { name: String, path: Option<String>, icon: Option<Arc<Vec<u8>>> }
+pub struct Info { pub name: String, pub path: Option<String>, pub icon: Option<Arc<Vec<u8>>> }
 
 pub fn total(b: Bytes) -> u64 { b.0 + b.1 }
 fn add(a: &mut Bytes, b: Bytes) { a.0 += b.0; a.1 += b.1; }
@@ -109,7 +99,7 @@ pub struct Worker {
     steps: Option<Steps>,
     older: u32,
     hist: History,
-    profiles: HashMap<String, Vec<ConnectionProfile>>,
+    profiles: HashMap<String, Vec<Profile>>,
     /// Networks connected since the last refresh: the only ones whose numbers can have changed.
     touched: HashSet<String>,
     /// Saved networks still to be checked for use. None until the first load.
@@ -137,7 +127,7 @@ impl Worker {
     fn say(&self, s: &str) { self.send(Msg::Status(s.into())) }
 
     pub fn run(mut self, cmds: Receiver<Cmd>) {
-        unsafe { let _ = RoInitialize(RO_INIT_MULTITHREADED); }
+        os::start_thread();
         if !self.slow { self.snapshot() } // what was saved last time, before Windows is asked anything
         loop {
             // Older days and networks are read one at a time, only while nothing else is waiting.
@@ -154,7 +144,7 @@ impl Worker {
                     self.steps = None;
                     self.send(Msg::Idle(id, done.is_ok()));
                     self.keep(false);
-                    match done { Ok(()) => self.done(), Err(e) => self.say(&format!("Windows couldn't read everything: {}", e.message())) }
+                    match done { Ok(()) => self.done(), Err(e) => self.say(&format!("{} couldn't read everything: {}", os::NAME, e.message())) }
                 }
                 Some(Cmd::Totals) => if self.refresh().is_ok() { self.keep(false); self.done() },
                 Some(Cmd::Detail { app, ids, net }) => {
@@ -223,13 +213,13 @@ impl Worker {
     }
 
     fn keep(&mut self, now: bool) {
-        if !now && date::now() - self.saved < 2 * MINUTE { return }
+        if os::RECORDER || !now && date::now() - self.saved < 2 * MINUTE { return }
         self.saved = date::now();
         if let Err(e) = self.hist.save() { self.say(&format!("Couldn't save the history: {e}")) }
     }
 
     fn snapshot(&self) {
-        let (current, adapter, metered) = if self.demo { (Some("Home Wi-Fi".into()), None, false) } else { current() };
+        let (current, adapter, metered) = if self.demo { (Some("Home Wi-Fi".into()), None, false) } else { os::current() };
         let nets = self.hist.nets.iter().map(|(n, x)| (n.clone(), x.days.clone(), x.hours.clone())).collect();
         self.send(Msg::Snapshot(Snapshot { nets, current, adapter, metered }));
     }
@@ -261,6 +251,17 @@ impl Worker {
 
     fn targets(&self, net: &str) -> Vec<String> { self.hist.nets.keys().filter(|n| net.is_empty() || *n == net).cloned().collect() }
 
+    /// On Linux a recorder of our own keeps the history, so reading it again is all there is to do.
+    fn reread(&mut self) -> Result<()> {
+        os::flush()?;
+        self.hist.reload();
+        self.queue.get_or_insert_with(Vec::new);
+        self.step();
+        self.snapshot();
+        self.remember();
+        Ok(())
+    }
+
     /// Reads everything that can have changed since the last time.
     fn refresh(&mut self) -> Result<()> { self.refresh_for("", 1, 0) }
 
@@ -273,14 +274,9 @@ impl Worker {
             self.snapshot();
             return Ok(());
         }
-        let mut map: HashMap<String, Vec<ConnectionProfile>> = HashMap::new();
-        for p in NetworkInformation::GetConnectionProfiles()? {
-            let Ok(n) = p.ProfileName() else { continue };
-            let n = n.to_string_lossy();
-            if !n.is_empty() { map.entry(n).or_default().push(p) }
-        }
-        self.profiles = map;
-        let on = current().0;
+        if os::RECORDER { return self.reread() }
+        self.profiles = os::profiles()?;
+        let on = os::current().0;
         if self.queue.is_none() {
             // Any of these can have been used while the app was closed.
             self.touched.extend(self.hist.nets.keys().cloned());
@@ -327,13 +323,12 @@ impl Worker {
         Ok(())
     }
 
-    fn query(&self, net: &str, from: i64, to: i64, by: DataUsageGranularity) -> Result<Vec<Bytes>> {
+    fn query(&self, net: &str, from: i64, to: i64, hourly: bool) -> Result<Vec<Bytes>> {
         let mut sum: Vec<Bytes> = Vec::new();
         for p in self.profiles.get(net).into_iter().flatten() {
-            let list = p.GetNetworkUsageAsync(time(from), time(to), by, NetworkUsageStates::default())?.join()?;
-            for (i, u) in list.into_iter().enumerate() {
+            for (i, b) in os::usage(p, from, to, hourly)?.into_iter().enumerate() {
                 if sum.len() <= i { sum.push((0, 0)) }
-                add(&mut sum[i], (u.BytesReceived()?, u.BytesSent()?));
+                add(&mut sum[i], b);
             }
         }
         Ok(sum)
@@ -341,7 +336,7 @@ impl Worker {
 
     fn read_days(&mut self, net: &str) -> Result<bool> {
         let from = date::today() + 1 - KEEP_DAYS;
-        let list = self.query(net, date::start_of(from), date::now(), DataUsageGranularity::PerDay)?;
+        let list = self.query(net, date::start_of(from), date::now(), false)?;
         let used = list.iter().any(|b| total(*b) > 0);
         if used { for (i, b) in list.into_iter().enumerate() { self.hist.put_day(net, from + i as i64, b) } }
         Ok(used)
@@ -350,7 +345,7 @@ impl Worker {
     fn read_hours(&mut self, net: &str, from: i64, to: i64) -> Result<()> {
         let start = date::start_of(from);
         let mut days: BTreeMap<i64, [Bytes; 24]> = BTreeMap::new();
-        for (i, b) in self.query(net, start, to, DataUsageGranularity::PerHour)?.into_iter().enumerate() {
+        for (i, b) in self.query(net, start, to, true)?.into_iter().enumerate() {
             let (d, h) = date::day_hour(start + i as i64 * 60 * MINUTE);
             add(&mut days.entry(d).or_insert([(0, 0); 24])[h], b);
         }
@@ -361,10 +356,7 @@ impl Worker {
     fn ask_apps(&mut self, net: &str, from: i64, to: i64) -> Result<Sums> {
         let mut r = Sums::new();
         for p in self.profiles.get(net).cloned().into_iter().flatten() {
-            for a in p.GetAttributedNetworkUsageAsync(time(from), time(to), NetworkUsageStates::default())?.join()? {
-                let id = self.hist.id(&a.AttributionId()?.to_string_lossy());
-                add(r.entry(id).or_default(), (a.BytesReceived()?, a.BytesSent()?));
-            }
+            for (a, b) in os::apps(&p, from, to)? { add(r.entry(self.hist.id(&a)).or_default(), b) }
         }
         r.retain(|_, b| total(*b) > 0);
         Ok(r)
@@ -382,7 +374,7 @@ impl Worker {
     /// Days in a span that were used but whose apps haven't been read, newest first.
     fn missing(&self, net: &str, from: i64, to: i64) -> Vec<i64> {
         let Some(n) = self.hist.nets.get(net) else { return vec![] };
-        if self.demo || !self.profiles.is_empty() && !self.profiles.contains_key(net) { return vec![] }
+        if self.demo || os::RECORDER || !self.profiles.is_empty() && !self.profiles.contains_key(net) { return vec![] }
         let from = from.max(date::today() + 1 - KEEP_DAYS);
         if from > to { return vec![] }
         n.days.range(from..=to).rev().filter(|(d, b)| total(**b) > 0 && !n.apps.contains_key(d) && !self.skip.contains(&(net.into(), **d, true))).map(|x| *x.0).collect()
@@ -479,12 +471,13 @@ impl Worker {
         if self.demo { return DEMO_APPS.iter().take(5).map(|(n, k)| (self.hist.id(&format!("demo:{n}")), (k * k * 180_000, k * 90_000))).collect() }
         let (now, day) = (date::now(), date::today());
         if let Some(old) = self.recent.front().filter(|r| r.0 <= now - RECENT_MIN * MINUTE && r.1 == day) { return less(&self.since(day), &old.2) }
+        if os::RECORDER { return self.hist.last_minutes(now - RECENT_MIN * MINUTE) }
         // The app was opened a moment ago, so ask Windows.
-        match current().0 { Some(n) => self.ask_apps(&n, now - RECENT_MIN * MINUTE, now).unwrap_or_default(), None => Sums::new() }
+        match os::current().0 { Some(n) => self.ask_apps(&n, now - RECENT_MIN * MINUTE, now).unwrap_or_default(), None => Sums::new() }
     }
 
     fn set_away(&mut self, gone: bool) {
-        if self.demo || self.refresh().is_err() { return }
+        if self.demo || os::RECORDER || self.refresh().is_err() { return }
         if gone { let d = date::today(); self.away = Some((d, self.since(d))); return }
         self.back();
         self.keep(true);
@@ -513,7 +506,7 @@ impl Worker {
 
     fn info(&mut self, id: u32) -> Info {
         let name = &self.hist.ids[id as usize];
-        self.infos.entry(id).or_insert_with(|| resolve(name)).clone()
+        self.infos.entry(id).or_insert_with(|| os::resolve(name)).clone()
     }
 
     /// Joins networks and app versions into one row per app, biggest first.
@@ -548,148 +541,11 @@ impl Worker {
     }
 }
 
-fn time(t: i64) -> DateTime { DateTime { universal_time: t } }
-fn file_name(p: &str) -> String { p.rsplit('\\').next().unwrap_or(p).to_lowercase() }
+pub fn file_name(p: &str) -> String { p.rsplit(os::SLASH).next().unwrap_or(p).to_lowercase() }
 
-/// The connected network, its adapter, and whether Windows treats it as limited.
-fn current() -> (Option<String>, Option<GUID>, bool) {
-    let Ok(p) = NetworkInformation::GetInternetConnectionProfile() else { return (None, None, false) };
-    let limited = p.GetConnectionCost().and_then(|c| c.NetworkCostType()).is_ok_and(|t| t == NetworkCostType::Fixed || t == NetworkCostType::Variable);
-    (p.ProfileName().ok().map(|n| n.to_string_lossy()), p.NetworkAdapter().and_then(|a| a.NetworkAdapterId()).ok(), limited)
-}
-
-// ---- names and icons ----
-
-fn resolve(id: &str) -> Info {
-    let plain = |name: &str| Info { name: name.into(), path: None, icon: None };
-    if id.is_empty() { return plain("Not named by Windows") }
-    if let Some(n) = id.strip_prefix("demo:") { return plain(n) }
-    let low = id.to_lowercase();
-    if low.starts_with("\\device\\") {
-        let path = drive_path(&low);
-        let file = file_name(&path);
-        let stem = file.strip_suffix(".exe").unwrap_or(&file).to_string();
-        if stem == "svchost" { return Info { name: "Windows services".into(), path: Some(path), icon: None } }
-        let there = Path::new(&path).exists();
-        let name = if there { description(&path) } else { None }.unwrap_or_else(|| capital(&stem.replace('_', " ")));
-        return Info { name, icon: if there { exe_icon(&path) } else { None }, path: Some(path) };
-    }
-    if let Some((full, publisher)) = id.rsplit_once('_') {
-        if publisher.len() == 13 && publisher.chars().all(|c| c.is_ascii_alphanumeric()) {
-            return store_app(id).unwrap_or_else(|| plain(&capital(&spaced(full.rsplit('.').next().unwrap_or(full)))));
-        }
-    }
-    plain(&id.replace("System\\", "System: "))
-}
-
-/// GamingServices -> Gaming Services
-fn spaced(s: &str) -> String {
-    let mut out = String::new();
-    let mut lower = false;
-    for c in s.chars() {
-        if lower && c.is_ascii_uppercase() { out.push(' ') }
-        lower = c.is_ascii_lowercase();
-        out.push(c);
-    }
-    out
-}
-
-fn capital(s: &str) -> String {
+pub fn capital(s: &str) -> String {
     let mut c = s.chars();
     c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
-}
-
-/// \device\harddiskvolume3\x.exe -> C:\x.exe
-fn drive_path(id: &str) -> String {
-    for d in b'A'..=b'Z' {
-        let mut buf = [0u16; 512];
-        let n = unsafe { QueryDosDeviceW(&HSTRING::from(format!("{}:", d as char)), Some(&mut buf)) };
-        if n == 0 { continue }
-        let end = buf.iter().position(|c| *c == 0).unwrap_or(0);
-        let root = String::from_utf16_lossy(&buf[..end]).to_lowercase() + "\\";
-        if let Some(rest) = id.strip_prefix(&root) { return format!("{}:\\{rest}", d as char) }
-    }
-    id.into()
-}
-
-fn description(path: &str) -> Option<String> {
-    unsafe {
-        let p = HSTRING::from(path);
-        let size = GetFileVersionInfoSizeW(&p, None);
-        if size == 0 { return None }
-        let mut data = vec![0u8; size as usize];
-        GetFileVersionInfoW(&p, None, size, data.as_mut_ptr() as _).ok()?;
-        let (mut ptr, mut len) = (std::ptr::null_mut(), 0u32);
-        if !VerQueryValueW(data.as_ptr() as _, &HSTRING::from("\\VarFileInfo\\Translation"), &mut ptr, &mut len).as_bool() || len < 4 { return None }
-        let t = std::slice::from_raw_parts(ptr as *const u16, 2);
-        let q = HSTRING::from(format!("\\StringFileInfo\\{:04x}{:04x}\\FileDescription", t[0], t[1]));
-        if !VerQueryValueW(data.as_ptr() as _, &q, &mut ptr, &mut len).as_bool() || len == 0 { return None }
-        let s = PCWSTR(ptr as *const u16).to_string().ok()?.trim().to_string();
-        (!s.is_empty()).then_some(s)
-    }
-}
-
-fn wic() -> Result<IWICImagingFactory> {
-    unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }
-}
-
-fn pixels(f: &IWICImagingFactory, src: &IWICBitmapSource) -> Result<Arc<Vec<u8>>> {
-    unsafe {
-        let scale = f.CreateBitmapScaler()?;
-        scale.Initialize(src, ICON, ICON, WICBitmapInterpolationModeFant)?;
-        let conv = f.CreateFormatConverter()?;
-        conv.Initialize(&scale, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)?;
-        let mut px = vec![0u8; (ICON * ICON * 4) as usize];
-        conv.CopyPixels(std::ptr::null(), ICON * 4, &mut px)?;
-        Ok(Arc::new(px))
-    }
-}
-
-fn exe_icon(path: &str) -> Option<Arc<Vec<u8>>> {
-    let mut name = [0u16; 260];
-    for (i, c) in path.encode_utf16().enumerate() { if i >= 259 { return None } name[i] = c }
-    let mut icons = [HICON::default()];
-    unsafe {
-        let n = PrivateExtractIconsW(&name, 0, ICON as i32, ICON as i32, Some(&mut icons), None, 0);
-        if n == 0 || n == u32::MAX || icons[0].is_invalid() { return None }
-        icon_pixels(icons[0])
-    }
-}
-
-/// Copies an icon's pixels and frees the icon.
-pub fn icon_pixels(i: HICON) -> Option<Arc<Vec<u8>>> {
-    unsafe {
-        let r = wic().and_then(|f| pixels(&f, &f.CreateBitmapFromHICON(i)?.cast()?));
-        let _ = DestroyIcon(i);
-        r.ok()
-    }
-}
-
-fn image_icon(path: &str) -> Option<Arc<Vec<u8>>> {
-    unsafe {
-        let f = wic().ok()?;
-        let d = f.CreateDecoderFromFilename(&HSTRING::from(path), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand).ok()?;
-        pixels(&f, &d.GetFrame(0).ok()?.cast().ok()?).ok()
-    }
-}
-
-fn store_app(family: &str) -> Option<Info> {
-    let list = PackageManager::new().ok()?.FindPackagesByUserSecurityIdPackageFamilyName(&HSTRING::new(), &HSTRING::from(family)).ok()?;
-    let p = list.into_iter().next()?;
-    let name = p.DisplayName().ok()?.to_string_lossy();
-    if name.trim().is_empty() || name.starts_with("ms-resource") { return None }
-    let logo = p.Logo().and_then(|u| u.Path()).ok().map(|u| unescape(&u.to_string_lossy()).trim_start_matches('/').replace('/', "\\"));
-    Some(Info { name, path: None, icon: logo.and_then(|l| image_icon(&l)) })
-}
-
-fn unescape(s: &str) -> String {
-    let b = s.as_bytes();
-    let (mut out, mut i) = (Vec::new(), 0);
-    while i < b.len() {
-        let hex = (b[i] == b'%').then(|| s.get(i + 1..i + 3)).flatten().and_then(|h| u8::from_str_radix(h, 16).ok());
-        match hex { Some(v) => { out.push(v); i += 3 } None => { out.push(b[i]); i += 1 } }
-    }
-    String::from_utf8_lossy(&out).into_owned()
 }
 
 // ---- made-up data for --demo and the README pictures ----
@@ -808,14 +664,5 @@ mod tests {
         let mut w = Worker::new(Post { out, window: 0 }, Default::default(), true, None, vec![]);
         w.show_apps(0, date::today(), date::today(), "").unwrap();
         assert!(matches!(rx.try_recv(), Ok(Msg::Apps(0, a)) if a.len() == DEMO_APPS.len()));
-    }
-
-    #[test]
-    fn names() {
-        assert_eq!(resolve("").name, "Not named by Windows");
-        assert_eq!(resolve("\\device\\nowhere\\language_server.exe").name, "Language server");
-        assert_eq!(resolve("Fake.GamingServices_8wekyb3d8bbzz").name, "Gaming Services");
-        assert_eq!(resolve("System\\IPv6 Control Message").name, "System: IPv6 Control Message");
-        assert_eq!(unescape("/C:/Program%20Files/a%"), "/C:/Program Files/a%");
     }
 }

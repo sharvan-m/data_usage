@@ -1,5 +1,6 @@
 fn main() {
     println!("cargo:rerun-if-changed=assets/logo.ico");
+    if std::env::var("CARGO_CFG_WINDOWS").is_err() { return }
     let mut r = winresource::WindowsResource::new();
     r.set_icon("assets/logo.ico");
     r.set("ProductName", "Data Usage");

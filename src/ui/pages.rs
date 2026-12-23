@@ -90,7 +90,7 @@ impl Ui {
         g.text(s, "Used while you were away", c.x + 23.0, c.y + 19.0, w - 200.0, bold(14), t.ink, Align::Left);
         let sum: u64 = idle.iter().map(|a| total(a.use_)).sum();
         if n > 0 { g.text(s, &format!("{} in the last 7 days", sz(sum)), c.x + 23.0, c.y + 19.0, w - 46.0, bold(14), t.ink, Align::Right); }
-        let about = if n == 0 { "Nothing recorded yet. It counts once you haven't touched the PC for 5 minutes, while this app is running (videos don't count)." } else { "After 5 minutes without mouse or keyboard, on all networks. Videos don't count." };
+        let about = if LINUX { "After 5 minutes without mouse or keyboard, on all networks. Wayland desktops don't tell apps about this, so nothing is counted there." } else if n == 0 { "Nothing recorded yet. It counts once you haven't touched the PC for 5 minutes, while this app is running (videos don't count)." } else { "After 5 minutes without mouse or keyboard, on all networks. Videos don't count." };
         g.wrap(s, about, c.x + 23.0, c.y + 40.0, w - 46.0, text(13), t.ink2);
         let top = idle.first().map_or(1.0, |a| total(a.use_).max(1) as f64);
         for (i, a) in idle.iter().take(n).enumerate() { self.app_row(s, g, a, rect(c.x + 10.0, c.y + 64.0 + 40.0 * i as f32, w - 20.0, 40.0), top) }
@@ -221,23 +221,25 @@ impl Ui {
         let day = self.settings.cycle_day();
         let on = self.snap.current.clone();
         let spot = on.as_ref().map(|n| { let v = self.settings.get(&format!("hotspot:{n}")).unwrap_or("auto"); [("Auto", "auto"), ("Off", "0"), ("On", "1")].map(|(l, k)| (l.to_string(), Act::Hotspot(k), v == k)).to_vec() }).unwrap_or_default();
-        let since = if self.since() == i64::MAX { "Nothing saved yet".to_string() } else { format!("Your history goes back to {} {} and keeps growing. Windows itself forgets after about 60 days.", date::long(self.since()), date::civil(self.since()).0) };
+        let since = if self.since() == i64::MAX { "Nothing saved yet".to_string() } else { format!("Your history goes back to {} {} and keeps growing. {}", date::long(self.since()), date::civil(self.since()).0, if LINUX { "Linux keeps none itself, so it began with this app." } else { "Windows itself forgets after about 60 days." }) };
         type Row = (String, String, Vec<(String, Act, bool)>);
         let row = |a: &str, b: &str, o: Vec<(String, Act, bool)>| -> Row { (a.into(), b.into(), o) };
-        let groups: Vec<(&str, Vec<Row>)> = vec![
+        let mut groups: Vec<(&str, Vec<Row>)> = vec![
             ("General", vec![
                 row("Refresh automatically", "How often the numbers update while the window is open", set("refresh", self.settings.refresh().to_string(), &[("Off", "0"), ("10 s", "10"), ("30 s", "30"), ("1 min", "60"), ("5 min", "300")])),
-                row("Theme", "Colors of the app", set("theme", theme.into(), &[("Windows", "auto"), ("Light", "light"), ("Dark", "dark")])),
-                row("Keep running when closed", "The close button hides the app next to the clock, so alerts and idle usage keep working", flag("tray", false)),
-                row("Start with Windows", "Opens next to the clock when you sign in", vec![(SWITCH.into(), Act::Startup, self.startup)]),
+                row("Theme", "Colors of the app", set("theme", theme.into(), &[(if LINUX { "System" } else { "Windows" }, "auto"), ("Light", "light"), ("Dark", "dark")])),
+                if LINUX { row("Keep recording when closed", "Linux doesn't save this itself: data is only counted while the small recorder runs", flag("tray", true)) }
+                else { row("Keep running when closed", "The close button hides the app next to the clock, so alerts and idle usage keep working", flag("tray", false)) },
+                if LINUX { row("Record from sign-in", "Starts the recorder when you sign in, without opening this window", vec![(SWITCH.into(), Act::Startup, self.startup)]) }
+                else { row("Start with Windows", "Opens next to the clock when you sign in", vec![(SWITCH.into(), Act::Startup, self.startup)]) },
             ]),
             ("Limits and alerts", vec![
                 row("Month starts on day", "The day your data plan renews. Used by \"This month\", \"Last month\" and data limits.", vec![("\u{2212}".into(), Act::StartDay(-1), false), (day.to_string(), Act::StartDay(0), true), ("+".into(), Act::StartDay(1), false)]),
-                row("Limit alerts", "A Windows notification at 80% and 100% of a data limit", flag("alerts", true)),
+                row("Limit alerts", "A notification at 80% and 100% of a data limit", flag("alerts", true)),
                 row("Weekly summary", "A notification with last week's total when a new week starts", flag("weekly", true)),
             ]),
             ("Hotspot mode", vec![
-                (on.as_ref().map_or("Not connected".into(), |n| format!("{n} is a hotspot")), "For a phone's hotspot or other limited data. Auto uses the \"metered\" setting in Windows.".into(), spot),
+                (on.as_ref().map_or("Not connected".into(), |n| format!("{n} is a hotspot")), "For a phone's hotspot or other limited data. Auto uses the \"metered\" setting of your system.".into(), spot),
                 row("Tell me every", "A notification each time this much is used on a hotspot", set("hotspotStep", self.settings.number("hotspotStep", 250).to_string(), &[("Off", "0"), ("100 MB", "100"), ("250 MB", "250"), ("500 MB", "500"), ("1 GB", "1024")])),
             ]),
             ("Mini speed window", vec![
@@ -253,6 +255,8 @@ impl Ui {
             ]),
             ("Saved history", vec![row("Kept on this PC only", &since, vec![(BUTTON.to_string() + "Open folder", Act::Folder, false)])]),
         ];
+        // Parts that only Windows has.
+        if LINUX { groups.retain(|g| g.0 != "Mini speed window" && g.0 != "Blocked apps") }
         const ROW: f32 = 60.0;
         let view = rect(x, 104.0, right - x + 14.0, h - 126.0);
         g.clip(view);
@@ -282,8 +286,7 @@ impl Ui {
             }
             y = c.y + c.h + 12.0;
         }
-        self.button(s, g, rect(x, y + 4.0, 190.0, 32.0), &view, "Windows data settings", Act::WinSettings);
-        y += 44.0;
+        if !LINUX { self.button(s, g, rect(x, y + 4.0, 190.0, 32.0), &view, "Windows data settings", Act::WinSettings); y += 44.0 }
         g.unclip();
         self.finish_panel(g, 1, view, y - y0);
     }

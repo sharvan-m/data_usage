@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Data Usage
+Comment=See how much internet data you use, by network and app
+Exec=data-usage
+Icon=data-usage
+Terminal=false
+Categories=Network;Monitor;
+Keywords=internet;traffic;bandwidth;wifi;
+StartupWMClass=data-usage

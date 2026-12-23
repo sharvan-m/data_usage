@@ -1,40 +1,71 @@
 //! Local calendar days, counted from 1 January 1601 like Windows file times.
-use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
-use windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
-use windows::Win32::System::Time::*;
-
 const DAY: i64 = 864_000_000_000;
 const MONTHS: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
 /// Monday first, like the days since 1601, which began on a Monday.
 pub const WEEKDAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 
-fn ticks(f: FILETIME) -> i64 {
-    ((f.dwHighDateTime as i64) << 32) | f.dwLowDateTime as i64
+/// 1 January 1970 as a day number.
+const UNIX_DAY: i64 = 134_774;
+
+#[cfg(windows)]
+mod clock {
+    use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
+    use windows::Win32::System::Time::*;
+
+    fn ticks(f: FILETIME) -> i64 { ((f.dwHighDateTime as i64) << 32) | f.dwLowDateTime as i64 }
+    fn system(t: i64) -> SYSTEMTIME {
+        let f = FILETIME { dwLowDateTime: t as u32, dwHighDateTime: (t >> 32) as u32 };
+        let mut s = SYSTEMTIME::default();
+        unsafe { let _ = FileTimeToSystemTime(&f, &mut s); }
+        s
+    }
+    fn file(s: &SYSTEMTIME) -> i64 {
+        let mut f = FILETIME::default();
+        unsafe { let _ = SystemTimeToFileTime(s, &mut f); }
+        ticks(f)
+    }
+    pub fn now() -> i64 { ticks(unsafe { GetSystemTimeAsFileTime() }) }
+    pub fn local(t: i64) -> i64 {
+        let mut l = SYSTEMTIME::default();
+        unsafe { let _ = SystemTimeToTzSpecificLocalTime(None, &system(t), &mut l); }
+        file(&l)
+    }
+    pub fn utc(day: i64) -> i64 {
+        let mut u = SYSTEMTIME::default();
+        unsafe { let _ = TzSpecificLocalTimeToSystemTime(None, &system(day * super::DAY), &mut u); }
+        file(&u)
+    }
 }
 
-fn system(t: i64) -> SYSTEMTIME {
-    let f = FILETIME { dwLowDateTime: t as u32, dwHighDateTime: (t >> 32) as u32 };
-    let mut s = SYSTEMTIME::default();
-    unsafe { let _ = FileTimeToSystemTime(&f, &mut s); }
-    s
-}
+#[cfg(target_os = "linux")]
+mod clock {
+    use super::{civil, DAY, UNIX_DAY};
+    const SECOND: i64 = 10_000_000;
+    const START: i64 = UNIX_DAY * DAY;
 
-fn file(s: &SYSTEMTIME) -> i64 {
-    let mut f = FILETIME::default();
-    unsafe { let _ = SystemTimeToFileTime(s, &mut f); }
-    ticks(f)
+    pub fn now() -> i64 { START + std::time::UNIX_EPOCH.elapsed().map_or(0, |d| (d.as_nanos() / 100) as i64) }
+    pub fn local(t: i64) -> i64 {
+        let s = (t - START).div_euclid(SECOND) as _;
+        unsafe {
+            let mut l: libc::tm = std::mem::zeroed();
+            if libc::localtime_r(&s, &mut l).is_null() { return t }
+            t + l.tm_gmtoff as i64 * SECOND
+        }
+    }
+    pub fn utc(day: i64) -> i64 {
+        let (y, m, d) = civil(day);
+        unsafe {
+            let mut l: libc::tm = std::mem::zeroed();
+            (l.tm_year, l.tm_mon, l.tm_mday, l.tm_isdst) = (y - 1900, m as i32 - 1, d as i32, -1);
+            START + libc::mktime(&mut l) as i64 * SECOND
+        }
+    }
 }
 
 /// Now, in UTC ticks of 100 ns.
-pub fn now() -> i64 {
-    ticks(unsafe { GetSystemTimeAsFileTime() })
-}
-
-fn local(t: i64) -> i64 {
-    let mut l = SYSTEMTIME::default();
-    unsafe { let _ = SystemTimeToTzSpecificLocalTime(None, &system(t), &mut l); }
-    file(&l)
-}
+pub fn now() -> i64 { clock::now() }
+fn local(t: i64) -> i64 { clock::local(t) }
 fn local_now() -> i64 { local(now()) }
 
 /// The local day and hour of a UTC time.
@@ -54,19 +85,25 @@ pub fn clock() -> String {
 }
 
 /// The UTC time at which a local day starts.
-pub fn start_of(day: i64) -> i64 {
-    let mut u = SYSTEMTIME::default();
-    unsafe { let _ = TzSpecificLocalTimeToSystemTime(None, &system(day * DAY), &mut u); }
-    file(&u)
-}
+pub fn start_of(day: i64) -> i64 { clock::utc(day) }
 
+/// Year, month and day of a day number (Howard Hinnant's calendar formulas).
 pub fn civil(day: i64) -> (i32, u32, u32) {
-    let s = system(day * DAY);
-    (s.wYear as i32, s.wMonth as u32, s.wDay as u32)
+    let z = day - UNIX_DAY + 719_468;
+    let era = z.div_euclid(146_097);
+    let e = z.rem_euclid(146_097);
+    let y = (e - e / 1460 + e / 36_524 - e / 146_096) / 365;
+    let n = e - (365 * y + y / 4 - y / 100);
+    let p = (5 * n + 2) / 153;
+    let m = if p < 10 { p + 3 } else { p - 9 };
+    ((y + era * 400 + (m <= 2) as i64) as i32, m as u32, (n - (153 * p + 2) / 5 + 1) as u32)
 }
 
 pub fn from_civil(y: i32, m: u32, d: u32) -> i64 {
-    file(&SYSTEMTIME { wYear: y as u16, wMonth: m as u16, wDay: d as u16, ..Default::default() }) / DAY
+    let y = y as i64 - (m <= 2) as i64;
+    let (era, y) = (y.div_euclid(400), y.rem_euclid(400));
+    let n = (153 * (m as i64 + if m > 2 { -3 } else { 9 }) + 2) / 5 + d as i64 - 1;
+    era * 146_097 + y * 365 + y / 4 - y / 100 + n - 719_468 + UNIX_DAY
 }
 
 pub fn add_month(day: i64, n: i32) -> i64 {
@@ -95,6 +132,12 @@ mod tests {
         assert_eq!(long(d + 9), "1 January");
         assert_eq!(civil(add_month(from_civil(2026, 12, 5), 1)), (2027, 1, 5));
         assert_eq!(civil(add_month(from_civil(2026, 1, 5), -1)), (2025, 12, 5));
+    }
+
+    #[test]
+    fn every_day_has_its_date() {
+        assert_eq!((civil(0), civil(UNIX_DAY), from_civil(2024, 2, 29) + 1), ((1601, 1, 1), (1970, 1, 1), from_civil(2024, 3, 1)));
+        for d in 0..200_000 { let (y, m, n) = civil(d); assert_eq!(from_civil(y, m, n), d) }
     }
 
     #[test]

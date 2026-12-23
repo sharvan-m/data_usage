@@ -1,7 +1,7 @@
 //! Everything read so far, kept in `history.txt` next to the exe. A finished day never changes, so it is
 //! read from Windows once. It is also how the app remembers more than the 60 days Windows keeps.
 use crate::data::{total, Bytes, Days};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -31,6 +31,8 @@ pub struct History {
     /// Fingerprints of the saved networks already checked for use, and the day of the last full check.
     pub checked: HashSet<u64>,
     pub scanned: i64,
+    /// Each app's use in the last minutes. Only the Linux recorder writes these.
+    pub minutes: VecDeque<(i64, Rows)>,
 }
 
 const HEAD: &str = "Data Usage history 1";
@@ -78,6 +80,7 @@ impl History {
                 n.seen = p.next()?.parse().ok()?;
                 n.partial = p.next()?.parse().ok()?;
             }
+            "m" => { let r = rows(p.next()?, self.ids.len()); self.minutes.push_back((first.parse().ok()?, r)); }
             "z" => { let r = rows(p.next()?, self.ids.len()); self.idle.insert(first.parse().ok()?, r); }
             "d" => { let b = (p.next()?.parse().ok()?, p.next()?.parse().ok()?); Arc::make_mut(&mut self.nets.get_mut(net)?.days).insert(first.parse().ok()?, b); }
             "h" => {
@@ -97,6 +100,7 @@ impl History {
         let _ = writeln!(t, "scan\t{}", self.scanned);
         for p in &self.checked { let _ = writeln!(t, "p\t{p}"); }
         for (day, r) in &self.idle { put_rows(&mut t, 'z', *day, r) }
+        for (at, r) in &self.minutes { put_rows(&mut t, 'm', *at, r) }
         for (name, n) in &self.nets {
             let _ = writeln!(t, "n\t{}\t{}\t{}", esc(name), n.seen, n.partial);
             for (d, b) in n.days.iter() { let _ = writeln!(t, "d\t{d}\t{}\t{}", b.0, b.1); }
@@ -116,6 +120,44 @@ impl History {
         let tmp = p.with_extension("new");
         std::fs::write(&tmp, self.text())?;
         std::fs::rename(tmp, p)
+    }
+
+    /// Takes over what the recorder has saved since.
+    pub fn reload(&mut self) { *self = Self::load(self.path.take()) }
+
+    /// Each app's use since a moment in the last few minutes.
+    pub fn last_minutes(&self, from: i64) -> HashMap<u32, Bytes> {
+        let mut sum = HashMap::new();
+        for (_, r) in self.minutes.iter().filter(|m| m.0 >= from) { add_rows(&mut sum, r) }
+        sum
+    }
+
+    /// Adds freshly counted bytes. What no app accounts for goes to the one without a name.
+    #[cfg(any(target_os = "linux", test))]
+    pub fn count(&mut self, net: &str, now: i64, all: Bytes, apps: Vec<(String, Bytes)>, away: bool) {
+        let (day, hour) = crate::date::day_hour(now);
+        let mut rows: HashMap<u32, Bytes> = HashMap::new();
+        let mut left = all;
+        for (a, b) in apps {
+            // Packets also carry addresses, so apps can never have used more than the network did.
+            let b = (b.0.min(left.0), b.1.min(left.1));
+            left = (left.0 - b.0, left.1 - b.1);
+            if total(b) > 0 { let id = self.id(&a); add_rows(&mut rows, &vec![(id, b)]) }
+        }
+        if total(left) > 0 { let id = self.id(""); add_rows(&mut rows, &vec![(id, left)]) }
+        let rows: Rows = rows.into_iter().collect();
+        let join = |to: &mut Rows| { let mut m = HashMap::new(); add_rows(&mut m, to); add_rows(&mut m, &rows); *to = m.into_iter().collect() };
+        let n = self.nets.entry(net.into()).or_default();
+        n.seen = now;
+        let d = Arc::make_mut(&mut n.days).entry(day).or_default();
+        *d = (d.0 + all.0, d.1 + all.1);
+        let h = &mut Arc::make_mut(&mut n.hours).entry(day).or_insert([(0, 0); 24])[hour];
+        *h = (h.0 + all.0, h.1 + all.1);
+        join(n.apps.entry(day).or_default());
+        if away { join(self.idle.entry(day).or_default()) }
+        const MINUTE: i64 = 600_000_000;
+        match self.minutes.back_mut().filter(|m| now - m.0 < MINUTE && now >= m.0) { Some(m) => join(&mut m.1), None => self.minutes.push_back((now, rows.clone())) }
+        while self.minutes.front().is_some_and(|m| now - m.0 > 11 * MINUTE) { self.minutes.pop_front(); }
     }
 
     /// The number that stands for an app id.
@@ -169,6 +211,27 @@ mod tests {
         std::fs::write(&p, "something else").unwrap();
         assert!(History::load(Some(p.clone())).nets.is_empty());
         std::fs::remove_file(p).unwrap();
+    }
+
+    #[test]
+    fn counted_bytes_add_up() {
+        let mut h = History::default();
+        let now = crate::date::now();
+        h.count("n", now, (100, 50), vec![("a".into(), (60, 10)), ("b".into(), (70, 10))], false);
+        h.count("n", now + 20_000_000, (10, 0), vec![("a".into(), (10, 0))], true);
+        let day = crate::date::day_of(now);
+        assert_eq!(h.nets["n"].days.values().fold(0, |s, b| s + total(*b)), 160);
+        assert_eq!(h.nets["n"].hours.values().flatten().fold(0, |s, b| s + total(*b)), 160);
+        let mut sum = HashMap::new();
+        for r in h.nets["n"].apps.values() { add_rows(&mut sum, r) }
+        let of = |a: &str| sum[&(h.ids.iter().position(|i| i == a).unwrap() as u32)];
+        assert_eq!((of("a"), of("b"), of("")), ((70, 10), (40, 10), (0, 30)));
+        assert_eq!(h.last_minutes(now - 1).values().map(|b| total(*b)).sum::<u64>(), 160);
+        assert_eq!(h.idle.range(day..).flat_map(|r| r.1).map(|r| total(r.1)).sum::<u64>(), 10);
+        let mut again = History::default();
+        let mut net = String::new();
+        for l in h.text().lines().skip(1) { again.line(l, &mut net); }
+        assert_eq!((again.minutes, again.idle), (h.minutes, h.idle));
     }
 
     #[test]
