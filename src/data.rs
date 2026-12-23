@@ -1,5 +1,6 @@
 //! Reads data use from Windows on its own thread, and works out app names and icons. Nothing leaves the PC.
 use crate::date;
+use crate::firewall::Blocked;
 use crate::history::{add_rows, print, History, Hours, Rows};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -39,10 +40,25 @@ pub enum Msg {
     Status(String),
     Snapshot(Snapshot),
     Apps(u32, Vec<App>),
-    Detail(String, Vec<(i64, u64)>),
+    /// App, network, and its last days; None if they couldn't be read.
+    Detail(String, String, Option<Vec<(i64, u64)>>),
     Insights(Insights),
     /// This load has finished, whether or not it worked.
     Idle(u32),
+    /// Blocked apps, and what to say if a change didn't go through.
+    Blocked(Option<Blocked>, String),
+    /// The newest version on GitHub; None if it couldn't be asked.
+    Update(Option<String>),
+}
+
+/// Hands a message to the window from any thread.
+#[derive(Clone)]
+pub struct Post { pub out: Sender<Msg>, pub window: usize }
+impl Post {
+    pub fn send(&self, m: Msg) {
+        let _ = self.out.send(m);
+        unsafe { let _ = PostMessageW(Some(HWND(self.window as *mut _)), WM_DATA, WPARAM(0), LPARAM(0)); }
+    }
 }
 
 #[derive(Default, Clone)]
@@ -59,6 +75,8 @@ pub struct Insights { pub week: i64, pub week_apps: Vec<App>, pub recent: Vec<Ap
 pub struct App {
     pub name: String,
     pub path: Option<String>,
+    /// Every version of the exe that still exists.
+    pub exes: Vec<String>,
     pub icon: Option<Arc<Vec<u8>>>,
     pub ids: HashSet<u32>,
     pub use_: Bytes,
@@ -76,8 +94,7 @@ fn less(a: &Sums, b: &Sums) -> Sums {
 }
 
 pub struct Worker {
-    out: Sender<Msg>,
-    window: usize,
+    post: Post,
     latest: Arc<AtomicU32>,
     demo: bool,
     hist: History,
@@ -99,16 +116,13 @@ pub struct Worker {
 
 impl Worker {
     /// `known`: networks remembered by older versions of the app.
-    pub fn new(out: Sender<Msg>, window: usize, latest: Arc<AtomicU32>, demo: bool, path: Option<PathBuf>, known: Vec<String>) -> Self {
+    pub fn new(post: Post, latest: Arc<AtomicU32>, demo: bool, path: Option<PathBuf>, known: Vec<String>) -> Self {
         let mut hist = if demo { demo_history() } else { History::load(path) };
         for k in known { hist.nets.entry(k).or_default(); }
-        Self { out, window, latest, demo, hist, profiles: HashMap::new(), touched: HashSet::new(), queue: None, skip: HashSet::new(), spans: HashMap::new(), infos: HashMap::new(), recent: VecDeque::new(), away: None, filled: false, saved: 0 }
+        Self { post, latest, demo, hist, profiles: HashMap::new(), touched: HashSet::new(), queue: None, skip: HashSet::new(), spans: HashMap::new(), infos: HashMap::new(), recent: VecDeque::new(), away: None, filled: false, saved: 0 }
     }
 
-    fn send(&self, m: Msg) {
-        let _ = self.out.send(m);
-        unsafe { let _ = PostMessageW(Some(HWND(self.window as *mut _)), WM_DATA, WPARAM(0), LPARAM(0)); }
-    }
+    fn send(&self, m: Msg) { self.post.send(m) }
     fn say(&self, s: &str) { self.send(Msg::Status(s.into())) }
 
     pub fn run(mut self, cmds: Receiver<Cmd>) {
@@ -127,12 +141,12 @@ impl Worker {
                     let done = self.load(id, from, to, &net, refresh, quiet);
                     self.send(Msg::Idle(id));
                     self.keep(false);
-                    match done { Ok(()) => self.done(), Err(e) => self.say(&format!("Couldn't read from Windows: {}", e.message())) }
+                    match done { Ok(()) => self.done(), Err(e) => self.say(&format!("Windows couldn't read everything: {}", e.message())) }
                 }
                 Some(Cmd::Totals) => if self.refresh().is_ok() { self.keep(false); self.done() },
                 Some(Cmd::Detail { app, ids, net }) => {
-                    let days = self.detail(&ids, &net).unwrap_or_default();
-                    self.send(Msg::Detail(app, days));
+                    let days = self.detail(&ids, &net).ok();
+                    self.send(Msg::Detail(app, net, days));
                 }
                 Some(Cmd::Insights { net, week }) => { let i = self.insights(&net, week); self.send(Msg::Insights(i)) }
                 Some(Cmd::Away(gone)) => self.set_away(gone),
@@ -176,13 +190,12 @@ impl Worker {
 
     fn show_apps(&mut self, id: u32, from: i64, to: i64, net: &str) -> Result<()> {
         let mut per = Vec::new();
-        for n in self.targets(net) {
-            let s = self.app_sums(&n, from, to)?;
-            per.push((n, s));
-        }
+        let mut done = Ok(());
+        // One network that can't be read shouldn't hide the others.
+        for n in self.targets(net) { match self.app_sums(&n, from, to) { Ok(s) => per.push((n, s)), Err(e) => done = Err(e) } }
         let rows = self.merge(per);
         self.send(Msg::Apps(id, rows));
-        Ok(())
+        done
     }
 
     fn targets(&self, net: &str) -> Vec<String> { self.hist.nets.keys().filter(|n| net.is_empty() || *n == net).cloned().collect() }
@@ -192,7 +205,8 @@ impl Worker {
         if self.demo { self.queue.get_or_insert_with(Vec::new); self.snapshot(); return Ok(()) }
         let mut map: HashMap<String, Vec<ConnectionProfile>> = HashMap::new();
         for p in NetworkInformation::GetConnectionProfiles()? {
-            let n = p.ProfileName()?.to_string_lossy();
+            let Ok(n) = p.ProfileName() else { continue };
+            let n = n.to_string_lossy();
             if !n.is_empty() { map.entry(n).or_default().push(p) }
         }
         self.profiles = map;
@@ -204,6 +218,7 @@ impl Worker {
             self.queue = Some(self.profiles.keys().filter(|n| !self.hist.nets.contains_key(*n) && (all || !self.hist.checked.contains(&print(n)))).cloned().collect());
         }
         if let Some(n) = &on { self.touched.insert(n.clone()); self.hist.nets.entry(n.clone()).or_default(); }
+        self.snapshot(); // so the speed card follows a new connection at once
         let mut list: Vec<String> = self.touched.iter().cloned().collect();
         list.sort_by_key(|n| (Some(n) != on.as_ref(), n.clone()));
         let mut done = Ok(());
@@ -394,13 +409,18 @@ impl Worker {
     fn set_away(&mut self, gone: bool) {
         if self.demo || self.refresh().is_err() { return }
         if gone { let d = date::today(); self.away = Some((d, self.since(d))); return }
+        self.back();
+        self.keep(true);
+    }
+
+    /// Books what was used since everyone left.
+    fn back(&mut self) {
         let Some((day, before)) = self.away.take() else { return };
         let used = less(&self.since(day), &before);
         let mut sum: Sums = Sums::new();
         if let Some(r) = self.hist.idle.get(&day) { add_rows(&mut sum, r) }
         add_rows(&mut sum, &used.into_iter().collect::<Rows>());
-        self.hist.idle.insert(day, sum.into_iter().collect());
-        self.keep(true);
+        if !sum.is_empty() { self.hist.idle.insert(day, sum.into_iter().collect()); }
     }
 
     fn insights(&mut self, net: &str, week: i64) -> Insights {
@@ -432,11 +452,13 @@ impl Worker {
         for (net, list) in per {
             for (id, b) in list {
                 let mut i = self.info(id);
+                let exe = i.path.clone().filter(|p| Path::new(p).exists());
                 if let Some(p) = i.path.clone().filter(|p| !Path::new(p).exists()) {
                     if let Some(x) = alive.get(&file_name(&p)) { i = x.clone() }
                 }
-                let row = rows.entry(i.name.to_lowercase()).or_insert_with(|| App { name: i.name, path: i.path, icon: None, ids: HashSet::new(), use_: (0, 0), by_net: Vec::new() });
+                let row = rows.entry(i.name.to_lowercase()).or_insert_with(|| App { name: i.name, path: i.path, exes: Vec::new(), icon: None, ids: HashSet::new(), use_: (0, 0), by_net: Vec::new() });
                 if row.icon.is_none() { row.icon = i.icon }
+                if let Some(e) = exe.filter(|e| !row.exes.contains(e)) { row.exes.push(e) }
                 add(&mut row.use_, b);
                 row.ids.insert(id);
                 match row.by_net.iter_mut().find(|x| x.0 == net) { Some(x) => x.1 += total(b), None => row.by_net.push((net.clone(), total(b))) }
@@ -628,7 +650,7 @@ fn demo_history() -> History {
 mod tests {
     use super::*;
 
-    fn worker(demo: bool) -> Worker { Worker::new(std::sync::mpsc::channel().0, 0, Default::default(), demo, None, vec![]) }
+    fn worker(demo: bool) -> Worker { Worker::new(Post { out: std::sync::mpsc::channel().0, window: 0 }, Default::default(), demo, None, vec![]) }
 
     #[test]
     fn merge_adds_networks_and_sorts() {
@@ -671,6 +693,30 @@ mod tests {
         w.recent.push_back((date::now() - 11 * MINUTE, t, w.since(t)));
         w.hist.nets.get_mut("n").unwrap().apps.insert(t, vec![(a, (150, 12))]);
         assert_eq!(w.just_used(), HashMap::from([(a, (50, 2))]));
+    }
+
+    #[test]
+    fn use_while_away_is_booked() {
+        let mut w = worker(false);
+        let t = date::today();
+        let a = w.hist.id("demo:A");
+        w.hist.nets.entry("n".into()).or_default().apps.insert(t, vec![(a, (100, 10))]);
+        for (left, came) in [((100, 10), (150, 12)), ((150, 12), (160, 12)), ((160, 12), (160, 12))] {
+            w.hist.nets.get_mut("n").unwrap().apps.insert(t, vec![(a, left)]);
+            w.away = Some((t, w.since(t)));
+            w.hist.nets.get_mut("n").unwrap().apps.insert(t, vec![(a, came)]);
+            w.back();
+        }
+        assert_eq!(w.hist.idle[&t], vec![(a, (60, 2))]); // both absences together
+        assert_eq!(w.insights("", t).idle[0].use_, (60, 2));
+    }
+
+    #[test]
+    fn an_unreadable_network_does_not_hide_the_rest() {
+        let (out, rx) = std::sync::mpsc::channel();
+        let mut w = Worker::new(Post { out, window: 0 }, Default::default(), true, None, vec![]);
+        w.show_apps(0, date::today(), date::today(), "").unwrap();
+        assert!(matches!(rx.try_recv(), Ok(Msg::Apps(0, a)) if a.len() == DEMO_APPS.len()));
     }
 
     #[test]

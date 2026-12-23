@@ -1,12 +1,14 @@
 #![windows_subsystem = "windows"]
 mod data;
 mod date;
+mod firewall;
 mod gfx;
 mod history;
 mod settings;
 mod ui;
+mod update;
 
-use data::{Worker, ICON, WM_DATA};
+use data::{Msg, Post, Worker, ICON, WM_DATA};
 use gfx::{Gfx, Shared};
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -49,6 +51,7 @@ static TASKBAR: AtomicU32 = AtomicU32::new(0);
 struct State {
     ui: Ui,
     window: HWND,
+    post: Post,
     msgs: Receiver<data::Msg>,
     shared: Shared,
     target: Option<(ID2D1HwndRenderTarget, Gfx)>,
@@ -104,6 +107,9 @@ impl State {
             let mut r = RECT::default();
             GetClientRect(h, &mut r)?;
             if IsIconic(h).as_bool() || r.right < 64 || r.bottom < 64 { return Ok(()) } // minimized: nothing to draw
+            // Too small a window for the layout? Then draw it a little smaller instead of cutting it off.
+            let dpi = GetDpiForWindow(h).max(96) as f32 / 96.0;
+            self.scale = dpi.min(r.right as f32 / 1020.0).min(r.bottom as f32 / 600.0);
             let (w, t) = (r.right as u32, r.bottom as u32);
             let mut full = FULL.swap(false, Relaxed);
             if self.target.is_none() { full = true; self.target = Some(self.shared.window(h, w, t)?) }
@@ -126,9 +132,16 @@ impl State {
         if tip != self.tip { tray(h, NIM_MODIFY, &tip, None); self.tip = tip }
         let list = self.ui.alerts();
         if !list.is_empty() { self.toast(h, "Data limit", &list.join("\n")) }
+        if let Some(n) = self.ui.update_due() { self.toast(h, "Data Usage update", &n) }
         if let Some(n) = self.ui.weekly_note() { self.toast(h, "Weekly summary", &n) }
     }
     fn toast(&self, h: HWND, title: &str, text: &str) { if self.test.is_none() { tray(h, NIM_MODIFY, &self.tip, Some((title, text))) } }
+
+    /// Asks GitHub for the newest version, on its own thread.
+    fn check_update(&self) {
+        let post = self.post.clone();
+        std::thread::spawn(move || post.send(Msg::Update(update::latest())));
+    }
 
     /// Opens or closes the mini speed window to match the setting.
     fn sync_mini(&mut self) {
@@ -414,11 +427,25 @@ fn ask(st: &mut State, h: HWND, a: Ask) {
             dark_frame(h, st.ui.dark);
             st.sync_mini();
         }
+        Ask::CheckUpdate => st.check_update(),
+        Ask::GetUpdate => unsafe { ShellExecuteW(None, w!("open"), update::PAGE, None, None, SW_SHOWNORMAL); },
+        Ask::Block(on, paths) => {
+            let post = st.post.clone();
+            std::thread::spawn(move || {
+                let note = match firewall::ask(on, &paths) {
+                    Ok(true) => String::new(),
+                    Ok(false) => "Nothing was changed, because Windows didn't get your permission.".into(),
+                    Err(e) => format!("Couldn't change Windows Firewall: {}", e.message()),
+                };
+                post.send(Msg::Blocked(firewall::list().ok(), note));
+            });
+        }
         Ask::Folder => {
             let dir = std::env::current_exe().ok().and_then(|p| p.parent().map(HSTRING::from));
             if let Some(d) = dir { unsafe { ShellExecuteW(None, w!("open"), &d, None, None, SW_SHOWNORMAL); } }
         }
-        Ask::Startup(on) => {
+        Ask::Startup => {
+            let on = !st.ui.startup;
             if st.demo { st.ui.startup = on; return }
             st.ui.help = start_with_windows(on).err().map_or(String::new(), |e| format!("Couldn't change this: {}", e.message()));
             st.ui.startup = starts_with_windows();
@@ -446,6 +473,7 @@ fn handle(st: &mut State, h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> Option<LRE
         WM_ERASEBKGND => Some(LRESULT(1)),
         WM_DATA => {
             while let Ok(x) = st.msgs.try_recv() { st.ui.receive(x) }
+            if st.ui.export_due() { ask(st, h, Ask::Export) }
             st.notify(h);
             st.after(h);
             done
@@ -478,7 +506,10 @@ fn handle(st: &mut State, h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> Option<LRE
                 REFRESH => if shown(h) { st.ui.auto() },
                 TOTALS => {
                     st.minutes += 1;
-                    if !shown(h) && st.test.is_none() && (st.mini.is_some() || st.minutes % 5 == 0) { st.ui.check_totals() }
+                    if st.minutes % 1440 == 0 && !st.demo && st.test.is_none() && st.ui.settings.on("updates", true) { st.check_update() }
+                    // With automatic refresh off, limits still need looking after while the window is open.
+                    let alone = !shown(h) || st.ui.settings.refresh() == 0 && st.ui.settings.on("alerts", true) && !st.ui.settings.limits().is_empty();
+                    if alone && st.test.is_none() && (st.mini.is_some() || st.minutes % 5 == 0) { st.ui.check_totals() }
                 }
                 NET => { unsafe { let _ = KillTimer(Some(h), NET); } st.ui.check_totals() }
                 GROW => {
@@ -519,7 +550,7 @@ fn handle(st: &mut State, h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> Option<LRE
                 VK_RETURN => { let a = st.ui.enter(); ask(st, h, a) }
                 VK_F5 => st.ui.load(true),
                 VK_F if unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0 && st.ui.page == Page::Overview => { st.ui.run(Act::Field(ui::SEARCH)); }
-                VK_ESCAPE => { st.ui.run(if st.ui.page == Page::Overview { Act::ClearSearch } else { Act::Page(Page::Overview) }); }
+                VK_ESCAPE => { st.ui.run(if st.ui.limit_is_open() { Act::Limit } else if st.ui.page == Page::Overview { Act::ClearSearch } else { Act::Page(Page::Overview) }); }
                 VK_DOWN => st.ui.scroll(2, 40.0),
                 VK_UP => st.ui.scroll(2, -40.0),
                 VK_NEXT => st.ui.scroll(1, 300.0),
@@ -593,7 +624,7 @@ extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             }
             WM_GETMINMAXINFO => {
                 let s = GetDpiForWindow(h).max(96) as f32 / 96.0;
-                (*(lp.0 as *mut MINMAXINFO)).ptMinTrackSize = POINT { x: (1020.0 * s) as i32, y: (600.0 * s) as i32 };
+                (*(lp.0 as *mut MINMAXINFO)).ptMinTrackSize = POINT { x: (760.0 * s) as i32, y: (450.0 * s) as i32 };
                 return LRESULT(0);
             }
             WM_CLOSE => {
@@ -662,9 +693,10 @@ fn start() -> Result<()> {
         let (out, msgs) = channel();
         let (cmds, inbox) = channel();
         let latest = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
-        let (seen, known, window) = (latest.clone(), settings.networks(), h.0 as usize);
+        let main_post = Post { out, window: h.0 as usize };
+        let (seen, known, post) = (latest.clone(), settings.networks(), main_post.clone());
         let saved = std::env::current_exe().ok().map(|p| p.with_file_name("history.txt"));
-        std::thread::spawn(move || Worker::new(out, window, seen, demo, saved, known).run(inbox));
+        std::thread::spawn(move || Worker::new(post, seen, demo, saved, known).run(inbox));
         let mut ui = Ui::new(settings, dark, cmds, latest);
         ui.logo = logo(inst);
         ui.startup = !demo && starts_with_windows();
@@ -675,7 +707,7 @@ fn start() -> Result<()> {
         let _ = SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some(&mut animate as *mut _ as _), Default::default());
         ui.load(false);
         let hidden = test.is_some();
-        let mut st = State { ui, msgs, shared: Shared::new()?, target: None, scale, grow_from: 0, animate: animate.as_bool(), theme, window: h, tip: String::new(), minimized: false, mini: None, away: false, minutes: 0, demo, leaving: false, started: date::now(), test: test.map(|t| (t, 0)) };
+        let mut st = State { ui, msgs, shared: Shared::new()?, target: None, scale, grow_from: 0, animate: animate.as_bool(), theme, window: h, post: main_post.clone(), tip: String::new(), minimized: false, mini: None, away: false, minutes: 0, demo, leaving: false, started: date::now(), test: test.map(|t| (t, 0)) };
         st.after(h);
         STATE.with(|s| *s.borrow_mut() = Some(st));
         SetTimer(Some(h), LIVE, 1000, None);
@@ -687,6 +719,11 @@ fn start() -> Result<()> {
             let key = RegisterHotKey(Some(h), 1, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_N.0 as u32).is_ok();
             STATE.with(|s| if let Some(s) = s.borrow_mut().as_mut() { s.ui.hotkey = key; s.sync_mini() });
             if !demo {
+                let look = STATE.with(|s| s.borrow().as_ref().is_some_and(|s| s.ui.settings.on("updates", true)));
+                std::thread::spawn(move || {
+                    if let Ok(b) = firewall::list() { main_post.send(Msg::Blocked(Some(b), String::new())) }
+                    if look { if let Some(v) = update::latest() { main_post.send(Msg::Update(Some(v))) } }
+                });
                 let to = h.0 as isize;
                 // Kept for as long as the app runs; dropping it would stop the messages.
                 std::mem::forget(NetworkInformation::NetworkStatusChanged(&NetworkStatusChangedEventHandler::new(move |_| PostMessageW(Some(HWND(to as _)), WM_NET, WPARAM(0), LPARAM(0)))));
@@ -711,6 +748,11 @@ fn logo(inst: HINSTANCE) -> Option<std::sync::Arc<Vec<u8>>> {
 }
 
 fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|a| a == firewall::FLAG) {
+        let ok = match args.get(1).map(String::as_str) { Some("block") => firewall::change(true, &args[2..]), Some("allow") => firewall::change(false, &args[2..]), _ => Err(E_INVALIDARG.into()) };
+        std::process::exit(ok.map_or_else(|e| e.code().0, |_| 0));
+    }
     if let Err(e) = start() {
         unsafe { MessageBoxW(None, &HSTRING::from(format!("Data Usage couldn't start: {}", e.message())), w!("Data Usage"), MB_ICONERROR); }
     }

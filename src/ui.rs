@@ -2,6 +2,8 @@
 mod pages;
 use crate::data::{total, App, Bytes, Cmd, Days, Insights, Msg, Snapshot};
 use crate::date;
+use crate::firewall::{blockable, Blocked};
+use crate::update;
 use crate::gfx::{bold, rect, symbol, text, title, Align, Font, Gfx, Rect, Shared};
 use crate::settings::Settings;
 use std::collections::VecDeque;
@@ -32,10 +34,10 @@ pub enum Period { Today, Week, Month, Cycle, Last, All }
 pub enum Page { Overview, Insights, Settings }
 
 #[derive(Clone, PartialEq, Debug)]
-pub enum Act { Period(Period), Net(String), Table, Limit, Field(usize), Save, App(String), Refresh, WinSettings, Page(Page), Week(i64), StartDay(i32), Hotspot(&'static str), Folder, Set(&'static str, &'static str), Startup(bool), Export, ClearSearch, Min, Max, Close }
+pub enum Act { Period(Period), Net(String), Table, Limit, Field(usize), Save, App(String), Refresh, WinSettings, Page(Page), Week(i64), StartDay(i32), Hotspot(&'static str), Folder, Set(&'static str, &'static str), Startup, Toggle(&'static str, bool), Export, ClearSearch, Block(String, bool), Unblock(String), CheckUpdate, GetUpdate, Min, Max, Close }
 
 /// Things only the window itself can do.
-pub enum Ask { Nothing, WinSettings, Changed, Startup(bool), Export, Folder, Min, Max, Close }
+pub enum Ask { Nothing, WinSettings, Changed, Startup, Export, Folder, Block(bool, Vec<String>), CheckUpdate, GetUpdate, Min, Max, Close }
 
 struct Zone { r: Rect, act: Act }
 #[derive(Default, Clone, Copy)]
@@ -54,7 +56,14 @@ pub struct Ui {
     pub logo: Option<Arc<Vec<u8>>>,
     pub fields: [String; 2],
     pub help: String,
-    pub focus: Option<usize>,
+    /// The control picked with the keyboard: remembered by what it does, as its place can change.
+    pub focus: Option<Act>,
+    pub blocked: Option<Blocked>,
+    /// What happened to the last block or unblock.
+    block_note: String,
+    update: Option<String>,
+    pub update_note: String,
+    export_waits: bool,
     pub startup: bool,
     /// Whether Ctrl+Alt+N could be claimed; another app may already have it.
     pub hotkey: bool,
@@ -69,7 +78,7 @@ pub struct Ui {
     limit_open: bool,
     typing: Option<usize>,
     open: Option<String>,
-    detail: Option<(String, Vec<(i64, u64)>)>,
+    detail: Option<(String, String, Option<Vec<(i64, u64)>>)>,
     speeds: VecDeque<(f64, f64)>,
     counters: Option<(u64, u64, i64)>,
     pub mouse: (f32, f32),
@@ -114,7 +123,7 @@ impl Ui {
     pub fn new(settings: Settings, dark: bool, cmds: Sender<Cmd>, latest: Arc<AtomicU32>) -> Self {
         Self {
             settings, dark, maximized: false, period: Period::Month, net: String::new(), snap: Default::default(), apps: vec![], loaded: false, grow: 1.0, logo: None,
-            fields: Default::default(), help: String::new(), focus: None, startup: false, hotkey: true, search: String::new(), page: Page::Overview, week: date::monday(date::today()) - 7, insights: None, session: None, loading: false, status: "Reading from Windows...".into(), table: false, limit_open: false, typing: None,
+            fields: Default::default(), help: String::new(), focus: None, blocked: None, block_note: String::new(), update: None, update_note: String::new(), export_waits: false, startup: false, hotkey: true, search: String::new(), page: Page::Overview, week: date::monday(date::today()) - 7, insights: None, session: None, loading: false, status: "Reading from Windows...".into(), table: false, limit_open: false, typing: None,
             open: None, detail: None, speeds: Default::default(), counters: None, mouse: (-1.0, -1.0), zones: vec![], panels: Default::default(), chart: Rect::default(), live: Default::default(), drag: None, cmds, latest,
         }
     }
@@ -184,7 +193,13 @@ impl Ui {
             Msg::Apps(id, a) => if id == self.latest.load(Ordering::Relaxed) { self.apps = a; self.loaded = true; self.ask_detail(); self.ask_insights() },
             Msg::Insights(i) => self.insights = Some(i),
             Msg::Idle(id) => if id == self.latest.load(Ordering::Relaxed) { self.loading = false },
-            Msg::Detail(app, d) => self.detail = Some((app, d)),
+            Msg::Detail(app, net, d) => self.detail = Some((app, net, d)),
+            Msg::Blocked(b, note) => { if b.is_some() { self.blocked = b } self.block_note = note }
+            Msg::Update(None) => self.update_note = "Couldn't reach GitHub. Check your connection and try again.".into(),
+            Msg::Update(Some(v)) => {
+                self.update_note = if update::newer(&v) { format!("Version {v} is available.") } else { "You have the latest version.".into() };
+                self.update = Some(v).filter(|v| update::newer(v));
+            }
         }
     }
 
@@ -211,8 +226,28 @@ impl Ui {
     // ---- input ----
 
     pub fn hit(&self, p: (f32, f32)) -> Option<usize> { self.zones.iter().rposition(|z| z.r.has(p)) }
+    pub fn limit_is_open(&self) -> bool { self.page == Page::Overview && self.limit_open }
     pub fn insights_ready(&self) -> bool { self.insights.is_some() }
-    pub fn detail_ready(&self) -> bool { self.detail.as_ref().map(|d| &d.0) == self.open.as_ref() }
+    pub fn detail_ready(&self) -> bool { self.detail.as_ref().is_some_and(|d| Some(&d.0) == self.open.as_ref() && d.1 == self.net) }
+
+    /// True once, when an export that was waiting for the apps can go ahead.
+    pub fn export_due(&mut self) -> bool { self.loaded && std::mem::take(&mut self.export_waits) }
+
+    /// A new version nobody has been told about yet.
+    pub fn update_due(&mut self) -> Option<String> {
+        let v = self.update.clone()?;
+        if self.settings.get("updateTold") == Some(v.as_str()) { return None }
+        let _ = self.settings.set("updateTold", Some(v.clone()));
+        Some(format!("Version {v} is available. Open the app to get it."))
+    }
+
+    /// How much of an app is blocked: None if it can't be blocked here at all.
+    fn block_state(&self, a: &App) -> Option<(usize, usize)> {
+        let exes = a.exes.iter().filter(|e| blockable(e));
+        let n = exes.clone().count();
+        let b = self.blocked.as_ref()?;
+        (n > 0).then(|| (exes.filter(|e| b.paths.contains(&e.to_lowercase())).count(), n))
+    }
     pub fn in_chart(&self, p: (f32, f32)) -> bool { (self.page != Page::Overview || !self.table) && self.chart.has(p) }
 
     fn thumb(&self, i: usize) -> Option<Rect> {
@@ -254,14 +289,14 @@ impl Ui {
     pub fn tab(&mut self, back: bool) {
         let n = self.zones.len();
         if n == 0 { return }
-        let i = match self.focus { None => if back { n - 1 } else { 0 }, Some(i) => if back { (i + n - 1) % n } else { (i + 1) % n } };
-        self.focus = Some(i);
+        let i = match self.focus.as_ref().and_then(|f| self.zones.iter().position(|z| z.act == *f)) { None => if back { n - 1 } else { 0 }, Some(i) => if back { (i + n - 1) % n } else { (i + 1) % n } };
+        self.focus = Some(self.zones[i].act.clone());
         self.typing = if let Act::Field(f) = self.zones[i].act { Some(f) } else { None };
     }
 
     pub fn enter(&mut self) -> Ask {
         match self.typing { Some(SEARCH) => return Ask::Nothing, Some(_) => return self.run(Act::Save), None => {} }
-        match self.focus.and_then(|i| self.zones.get(i)).map(|z| z.act.clone()) { Some(a) => self.run(a), None => Ask::Nothing }
+        match self.focus.clone().filter(|f| self.zones.iter().any(|z| z.act == *f)) { Some(a) => self.run(a), None => Ask::Nothing }
     }
 
     pub fn typed(&mut self, c: char) {
@@ -288,12 +323,12 @@ impl Ui {
                 self.limit_open = !self.limit_open;
                 let l = self.settings.limit(&self.net);
                 self.fields = [if l > 0.0 { short_num(l) } else { String::new() }, self.settings.cycle_day().to_string()];
-                self.help = format!("Saved for {}. Leave the limit empty to remove it. This only warns you here; it doesn't stop your internet.", self.who());
+                self.help = format!("The limit is for {}; the start day is for every network. Leave the limit empty to remove it. You get a warning at 80% and 100%, but your internet keeps working.", self.who());
                 if self.limit_open { self.typing = Some(0) }
             }
             Act::Field(f) => self.typing = Some(f),
             Act::Save => self.save(),
-            Act::App(n) => { self.open = if self.open.as_ref() == Some(&n) { None } else { Some(n) }; self.ask_detail() }
+            Act::App(n) => { self.open = if self.open.as_ref() == Some(&n) { None } else { Some(n) }; self.block_note.clear(); self.ask_detail() }
             Act::Refresh => self.load(true),
             Act::ClearSearch => self.search.clear(),
             Act::Page(p) => {
@@ -315,8 +350,20 @@ impl Ui {
                 self.help = self.settings.set(k, Some(v.into())).err().map_or(String::new(), |e| format!("Couldn't save: {e}"));
                 return Ask::Changed;
             }
-            Act::Startup(on) => return Ask::Startup(on),
+            Act::Toggle(k, default) => {
+                let on = !self.settings.on(k, default);
+                return self.run(Act::Set(k, if on { "1" } else { "0" }));
+            }
+            Act::Startup => return Ask::Startup,
+            Act::Export if !self.loaded => { self.export_waits = true; self.status = "The export opens as soon as the apps are read...".into() }
             Act::Export => return Ask::Export,
+            Act::Block(name, on) => if let Some(a) = self.apps.iter().find(|a| a.name == name) {
+                self.block_note = "Waiting for your permission in Windows...".into();
+                return Ask::Block(on, a.exes.iter().filter(|e| blockable(e)).cloned().collect());
+            }
+            Act::Unblock(p) => { self.block_note = "Waiting for your permission in Windows...".into(); return Ask::Block(false, vec![p]) }
+            Act::CheckUpdate => { self.update_note = "Asking GitHub...".into(); return Ask::CheckUpdate }
+            Act::GetUpdate => return Ask::GetUpdate,
             Act::WinSettings => return Ask::WinSettings,
             Act::Min => return Ask::Min,
             Act::Max => return Ask::Max,
@@ -410,11 +457,12 @@ impl Ui {
     #[allow(clippy::too_many_arguments)]
     fn button(&mut self, s: &Shared, g: &Gfx, r: Rect, clip: &Rect, label: &str, act: Act) {
         let t = self.theme();
-        let main = act == Act::Save;
+        let main = matches!(act, Act::Save | Act::GetUpdate);
         let hot = self.zone(r, clip, act);
-        if main { g.fill(r, 8.0, ACCENT) } else if hot { g.fill(r, 8.0, t.hover) }
-        if !main { g.outline(r, 8.0, 1.0, t.line) }
-        g.text(s, label, r.x, r.y + (r.h - 17.5) / 2.0, r.w, text(13), if main { WHITE } else { t.ink }, Align::Center);
+        g.fill(r, 8.0, if main { ACCENT } else if hot { t.base } else { t.grid });
+        if !main { g.outline(r, 8.0, 1.0, t.base) }
+        let icon = label.starts_with(|c: char| ('\u{e000}'..'\u{f8ff}').contains(&c));
+        g.text(s, label, r.x, r.y + (r.h - if icon { 12.0 } else { 17.5 }) / 2.0, r.w, if icon { symbol(12) } else { text(13) }, if main { WHITE } else { t.ink }, Align::Center);
     }
 
     fn card(&self, g: &Gfx, r: Rect) { let t = self.theme(); g.fill(r, 14.0, t.card); g.outline(r, 14.0, 1.0, t.line) }
@@ -443,7 +491,7 @@ impl Ui {
             if hot { g.fill(r, 0.0, if i == 2 { BAD } else { t.hover }) }
             g.text(s, icon, r.x, 12.0, r.w, symbol(10), if hot && i == 2 { WHITE } else if hot { t.ink } else { t.ink2 }, Align::Center);
         }
-        if let Some(z) = self.focus.and_then(|i| self.zones.get(i)) { g.outline(rect(z.r.x - 1.0, z.r.y - 1.0, z.r.w + 2.0, z.r.h + 2.0), 9.0, 2.0, t.down) }
+        if let Some(z) = self.focus.as_ref().and_then(|f| self.zones.iter().find(|z| z.act == *f)) { g.outline(rect(z.r.x - 1.0, z.r.y - 1.0, z.r.w + 2.0, z.r.h + 2.0), 9.0, 2.0, t.down) }
     }
 
     /// A row of choices where one is picked.
@@ -519,8 +567,12 @@ impl Ui {
             n if n > 0 && self.status.starts_with("Updated") => format!("{}, refreshes every {}", self.status, if n < 60 { format!("{n} s") } else { format!("{} min", n / 60) }),
             _ => self.status.clone(),
         };
-        let sh = s.wrapped_height(&status, text(12), 205.0);
+        let mut sh = s.wrapped_height(&status, text(12), 205.0);
         g.wrap(s, &status, 24.0, h - 76.0 - sh, 205.0, text(12), t.ink2);
+        if let Some(v) = self.update.clone() {
+            sh += 40.0;
+            self.button(s, g, rect(14.0, h - 76.0 - sh, 219.0, 30.0), &side, &format!("Get version {v}"), Act::GetUpdate);
+        }
 
         let r = rect(14.0, 208.0, 226.0, (h - 90.0 - sh - 208.0).max(40.0));
         let mut nets: Vec<(String, u64)> = self.snap.nets.iter().map(|n| (n.0.clone(), total(sum(&n.1, from, to)))).filter(|n| n.1 > 0 || n.0 == self.net || Some(&n.0) == self.snap.current.as_ref()).collect();
@@ -820,7 +872,7 @@ impl Ui {
             if self.zone(row, &r, Act::App(a.name.clone())) { g.fill(row, 8.0, t.hover) }
             if row.y + row.h > r.y && row.y < r.y + r.h { self.app_row(s, g, a, row, top) }
             y += 40.0;
-            if self.open.as_ref() == Some(&a.name) { y += self.draw_detail(s, g, a, r.x + 49.0, y, w - 59.0, sum) }
+            if self.open.as_ref() == Some(&a.name) { y += self.draw_detail(s, g, a, r.x + 49.0, y, w - 59.0, sum, &r) }
         }
         if small > 0 {
             g.text(s, &format!("{} more under 1 MB each", small), r.x + 13.0, y + 8.0, w, text(13), t.ink2, Align::Left);
@@ -844,14 +896,30 @@ impl Ui {
         }
         let (tx, tw) = (row.x + 49.0, row.w - 59.0);
         let sw = g.text(s, &sz(total(a.use_)), tx, row.y + 6.0, tw, bold(13), t.ink, Align::Right);
-        g.text(s, &a.name, tx, row.y + 6.0, tw - sw - 8.0, text(13), t.ink, Align::Left);
+        let blocked = self.block_state(a).is_some_and(|b| b.0 == b.1);
+        let mut nx = tx;
+        if blocked { nx += 5.0 + g.text(s, "\u{e72e}", tx, row.y + 8.0, 16.0, symbol(12), BAD, Align::Left); }
+        g.text(s, &if blocked { format!("{} (blocked)", a.name) } else { a.name.clone() }, nx, row.y + 6.0, tx + tw - nx - sw - 8.0, text(13), t.ink, Align::Left);
         g.fill(rect(tx, row.y + 29.0, (tw * (total(a.use_) as f64 / top) as f32).max(2.0), 4.0), 1.5, t.down);
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn draw_detail(&self, s: &Shared, g: &Gfx, a: &App, x: f32, y0: f32, w: f32, sum: f64) -> f32 {
+    fn draw_detail(&mut self, s: &Shared, g: &Gfx, a: &App, x: f32, y0: f32, w: f32, sum: f64, clip: &Rect) -> f32 {
         let t = self.theme();
-        let mut y = y0 + 2.0;
+        let mut y = y0 + 4.0;
+        let state = self.block_state(a);
+        if let Some((n, all)) = state {
+            let label = if n == all { "Allow internet" } else { "Block internet" };
+            self.button(s, g, rect(x, y, 128.0, 28.0), clip, label, Act::Block(a.name.clone(), n < all));
+            y += 34.0;
+        }
+        let off = state.is_some_and(|b| b.0 > 0) && self.blocked.as_ref().is_some_and(|b| !b.on);
+        let note = if !self.block_note.is_empty() { self.block_note.as_str() }
+            else if off { "Windows Firewall is off, so blocking has no effect right now." }
+            else if self.blocked.is_none() { "" }
+            else if state.is_some_and(|b| b.0 > 0 && b.0 < b.1) { "Part of this app is blocked. It was probably updated since. Block it again to cover all of it." }
+            else if state.is_none() { "This one can't be blocked here: it is part of Windows, a Store app, or no longer installed." } else { "" };
+        if !note.is_empty() { y += g.wrap(s, note, x, y, w, text(12), t.ink2) + 8.0 }
         let line = |l: &str, v: &str, y: &mut f32| {
             let vw = g.text(s, v, x, *y, w, text(13), t.ink, Align::Right);
             g.text(s, l, x, *y, w - vw - 8.0, text(13), t.ink2, Align::Left);
@@ -862,11 +930,11 @@ impl Ui {
         line("Share of app data", &format!("{}%", short_num((total(a.use_) as f64 / sum * 1000.0).round() / 10.0)), &mut y);
         for (n, b) in &a.by_net { line(&format!("On {n}"), &sz(*b), &mut y) }
         if let Some(p) = &a.path { y += 4.0 + g.wrap(s, p, x, y + 4.0, w, text(11), t.ink2) }
-        let days = self.detail.as_ref().filter(|d| d.0 == a.name);
+        let days = self.detail.as_ref().filter(|d| d.0 == a.name && d.1 == self.net).map(|d| d.2.as_deref());
         let f: Font = bold(13);
-        g.text(s, if days.is_some() { "Last 7 days" } else { "Last 7 days: reading..." }, x, y + 8.0, w, f, t.ink, Align::Left);
+        g.text(s, match days { None => "Last 7 days: reading...", Some(None) => "Last 7 days: couldn't be read", _ => "Last 7 days" }, x, y + 8.0, w, f, t.ink, Align::Left);
         y += 29.0;
-        for (d, b) in days.map_or(&[][..], |d| &d.1) { line(&if *d == date::today() { "Today".into() } else { date::weekday(*d) }, &if *b == 0 { "0".into() } else { sz(*b) }, &mut y) }
+        for (d, b) in days.flatten().unwrap_or_default() { line(&if *d == date::today() { "Today".into() } else { date::weekday(*d) }, &if *b == 0 { "0".into() } else { sz(*b) }, &mut y) }
         y + 10.0 - y0
     }
 }
@@ -975,6 +1043,57 @@ pub mod tests {
         assert_eq!(t.lines().count(), 8);
         assert!(t.contains(&format!("Day,{},3.00,1.00,4.00", date::iso(date::today()))));
         assert!(!name.contains(['/', ':']));
+    }
+
+    #[test]
+    fn keyboard_stays_on_the_same_control() {
+        let mut u = ui();
+        let z = |act: Act| Zone { r: Rect::default(), act };
+        u.zones = vec![z(Act::Refresh), z(Act::Page(Page::Settings))];
+        u.tab(false);
+        u.tab(false);
+        assert_eq!(u.focus, Some(Act::Page(Page::Settings)));
+        u.zones = vec![z(Act::Folder), z(Act::Page(Page::Settings)), z(Act::Refresh)]; // the page changed
+        u.tab(false);
+        assert_eq!(u.focus, Some(Act::Refresh));
+    }
+
+    #[test]
+    fn details_belong_to_one_network() {
+        let mut u = ui();
+        u.open = Some("A".into());
+        u.receive(Msg::Detail("A".into(), String::new(), Some(vec![])));
+        assert!(u.detail_ready());
+        u.run(Act::Net("other".into()));
+        assert!(!u.detail_ready()); // the old network's numbers are not shown
+    }
+
+    #[test]
+    fn export_waits_for_the_apps() {
+        let mut u = ui();
+        u.load(false);
+        assert!(matches!(u.run(Act::Export), Ask::Nothing) && !u.export_due());
+        u.receive(Msg::Apps(1, vec![]));
+        assert!(u.export_due() && !u.export_due() && matches!(u.run(Act::Export), Ask::Export));
+    }
+
+    #[test]
+    fn blocking_covers_every_version_but_not_windows() {
+        let mut u = ui();
+        u.apps = vec![App { name: "A".into(), path: None, exes: ["C:\\A\\1\\a.exe", "C:\\A\\2\\a.exe", "C:\\Windows\\a.exe"].map(String::from).into(), icon: None, ids: Default::default(), use_: (1, 1), by_net: vec![] }];
+        assert!(u.block_state(&u.apps[0]).is_none()); // the firewall hasn't been read yet
+        u.receive(Msg::Blocked(Some(Blocked { paths: ["c:\\a\\1\\a.exe".to_string()].into(), on: true }), String::new()));
+        assert_eq!(u.block_state(&u.apps[0]), Some((1, 2)));
+        assert!(matches!(u.run(Act::Block("A".into(), true)), Ask::Block(true, p) if p.len() == 2));
+    }
+
+    #[test]
+    fn an_update_is_told_once() {
+        let mut u = ui();
+        u.receive(Msg::Update(Some("99.0.0".into())));
+        assert!(u.update_due().is_some() && u.update_due().is_none() && u.update.is_some());
+        u.receive(Msg::Update(Some("1.0.0".into())));
+        assert!(u.update.is_none());
     }
 
     #[test]

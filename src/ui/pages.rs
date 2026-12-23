@@ -2,9 +2,13 @@
 use super::*;
 use crate::data::{Insights, RECENT_MIN};
 
+/// Marks a settings row that has a switch, or one button, instead of a list of choices.
+const SWITCH: &str = "\u{1}";
+const BUTTON: &str = "\u{2}";
+
 /// Colors from "a little" to "a lot", one hue.
 fn heat(dark: bool, v: f32) -> u32 {
-    let (a, b) = if dark { ([0x1c, 0x29, 0x3b], [0x8c, 0xc4, 0xff]) } else { ([0xdd, 0xea, 0xfb], [0x12, 0x46, 0x8c]) };
+    let (a, b) = if dark { ([0x17, 0x31, 0x24], [0x6a, 0xe8, 0x96]) } else { ([0xd6, 0xf1, 0xde], [0x0d, 0x5c, 0x2e]) };
     let mix = |i: usize| (a[i] as f32 + (b[i] as f32 - a[i] as f32) * v.clamp(0.0, 1.0)) as u32;
     0xff000000 | mix(0) << 16 | mix(1) << 8 | mix(2)
 }
@@ -72,10 +76,10 @@ impl Ui {
         let w = right - x;
         let cw = (w - 16.0) / 2.0;
         let info = std::mem::take(&mut self.insights);
-        self.draw_recent(s, g, rect(x, y0, cw, 300.0), &info);
-        self.draw_week(s, g, rect(x + cw + 16.0, y0, cw, 300.0), &view, &info);
+        self.draw_recent(s, g, rect(x, y0, cw, 312.0), &info);
+        self.draw_week(s, g, rect(x + cw + 16.0, y0, cw, 312.0), &view, &info);
         self.insights = info;
-        let map = rect(x, y0 + 316.0, w, 272.0);
+        let map = rect(x, y0 + 328.0, w, 272.0);
         self.draw_heat(s, g, map, &view);
         let info = std::mem::take(&mut self.insights);
         let idle = info.as_ref().map_or(&[][..], |i| &i.idle);
@@ -113,14 +117,19 @@ impl Ui {
         let (x, w, week) = (c.x + 23.0, c.w - 46.0, self.week);
         let today = date::today();
         let end = (week + 6).min(today);
-        g.text(s, "Weekly summary", x, c.y + 19.0, w - 80.0, bold(14), t.ink, Align::Left);
-        let span = format!("{} to {}{}", date::short(week), date::short(week + 6), if week + 6 >= today { ", so far" } else { "" });
-        g.text(s, &span, x, c.y + 40.0, w - 80.0, text(13), t.ink2, Align::Left);
-        self.button(s, g, rect(c.x + c.w - 91.0, c.y + 19.0, 32.0, 30.0), view, "\u{2039}", Act::Week(-1));
-        self.button(s, g, rect(c.x + c.w - 55.0, c.y + 19.0, 32.0, 30.0), view, "\u{203a}", Act::Week(1));
+        g.text(s, "Weekly summary", x, c.y + 19.0, w - 120.0, bold(14), t.ink, Align::Left);
+        // [<]  14 Dec to 20 Dec  [>]
+        let span = format!("{} to {}", date::short(week), date::short(week + 6));
+        let which = match (date::monday(today) - week) / 7 { 0 => "This week so far".into(), 1 => "Last week".into(), n => format!("{n} weeks ago") };
+        let nav = rect(x, c.y + 48.0, w, 34.0);
+        g.fill(nav, 9.0, t.page);
+        self.button(s, g, rect(nav.x, nav.y, 44.0, nav.h), view, "\u{e76b}", Act::Week(-1));
+        self.button(s, g, rect(nav.x + nav.w - 44.0, nav.y, 44.0, nav.h), view, "\u{e76c}", Act::Week(1));
+        g.text(s, &which, x, c.y + 20.0, w, text(13), t.ink2, Align::Right);
+        g.text(s, &span, nav.x + 48.0, nav.y + 7.0, nav.w - 96.0, bold(14), t.ink, Align::Center);
         let used = self.sum(&self.net, week, end);
-        g.text(s, &sz(total(used)), x, c.y + 66.0, w, title(28), t.ink, Align::Left);
-        g.text(s, &self.week_compare(week), x, c.y + 104.0, w, text(13), t.ink2, Align::Left);
+        g.text(s, &sz(total(used)), x, c.y + 90.0, w, title(28), t.ink, Align::Left);
+        g.text(s, &self.week_compare(week), x, c.y + 127.0, w, text(13), t.ink2, Align::Left);
         let busy = (week..=end).max_by_key(|d| total(self.sum(&self.net, *d, *d))).filter(|_| total(used) > 0);
         let net = self.snap.nets.iter().max_by_key(|n| total(sum(&n.1, week, end))).filter(|_| total(used) > 0);
         let mut rows: Vec<(String, String)> = vec![("Busiest day".into(), busy.map_or("None".into(), |d| format!("{}, {}", date::weekday(d), sz(total(self.sum(&self.net, d, d))))))];
@@ -131,7 +140,7 @@ impl Ui {
             None => rows.push(("Apps".into(), "reading...".into())),
         }
         for (i, (l, v)) in rows.iter().enumerate() {
-            let y = c.y + 136.0 + 24.0 * i as f32;
+            let y = c.y + 156.0 + 23.0 * i as f32;
             let lw = g.text(s, l, x, y, w, text(13), t.ink2, Align::Left);
             g.text(s, v, x + lw + 12.0, y, w - lw - 12.0, text(13), t.ink, Align::Right);
         }
@@ -171,7 +180,7 @@ impl Ui {
         self.chart = a.cut(view);
         let over = (self.chart.has(self.mouse) && self.drag.is_none()).then(|| ((((self.mouse.1 - a.y) / ch) as usize).min(6), (((self.mouse.0 - a.x) / cw) as usize).min(23)));
         for (wd, row) in m.iter().enumerate() {
-            g.text(s, date::WEEKDAYS[wd], c.x + 23.0, a.y + ch * wd as f32 + 3.0, 36.0, text(11), t.ink2, Align::Left);
+            g.text(s, date::WEEKDAYS[wd], c.x + 23.0, a.y + ch * wd as f32 + 2.0, 36.0, text(12), t.ink, Align::Left);
             for (hr, v) in row.iter().enumerate() {
                 let r = rect(a.x + cw * hr as f32, a.y + ch * wd as f32, cw - 2.0, ch - 2.0);
                 // Square root: otherwise one huge download would leave everything else looking empty.
@@ -179,7 +188,7 @@ impl Ui {
                 if over == Some((wd, hr)) { g.outline(r, 3.0, 2.0, t.ink) }
             }
         }
-        for hr in (0..24).step_by(3) { g.text(s, &date::hour_name(hr), a.x + cw * hr as f32, a.y + a.h + 4.0, 60.0, text(11), t.ink2, Align::Left); }
+        for hr in (0..24).step_by(3) { g.text(s, &date::hour_name(hr), a.x + cw * hr as f32, a.y + a.h + 5.0, 60.0, text(12), t.ink, Align::Left); }
         if let Some((wd, hr)) = over {
             let line = format!("{} {} to {}", date::WEEKDAYS[wd], date::hour_name(hr), date::hour_name(hr + 1));
             let (tw, th) = (150.0, 44.0);
@@ -200,11 +209,12 @@ impl Ui {
         self.chart = Rect::default();
         self.panels[2] = Panel::default();
         g.text(s, "Settings", x, 41.0, right - x, title(24), t.ink, Align::Left);
-        let help = if self.help.is_empty() { "Changes are saved right away".to_string() } else { self.help.clone() };
+        let help = if !self.block_note.is_empty() { self.block_note.clone() } else if self.help.is_empty() { "Changes are saved right away".to_string() } else { self.help.clone() };
         g.text(s, &help, x, 73.0, right - x, text(13), t.ink2, Align::Left);
 
         let set = |k: &'static str, now: String, list: &[(&'static str, &'static str)]| -> Vec<(String, Act, bool)> { list.iter().map(|(l, v)| (l.to_string(), Act::Set(k, v), now == *v)).collect() };
-        let flag = |k: &'static str, default: bool| set(k, if self.settings.on(k, default) { "1" } else { "0" }.into(), &[("Off", "0"), ("On", "1")]);
+        let flag = |k: &'static str, default: bool| vec![(SWITCH.to_string(), Act::Toggle(k, default), self.settings.on(k, default))];
+        let blocked: Vec<String> = self.blocked.iter().flat_map(|b| b.paths.iter().cloned()).collect();
         let theme = match self.settings.theme() { None => "auto", Some(false) => "light", Some(true) => "dark" };
         let day = self.settings.cycle_day();
         let on = self.snap.current.clone();
@@ -217,7 +227,7 @@ impl Ui {
                 row("Refresh automatically", "How often the numbers update while the window is open", set("refresh", self.settings.refresh().to_string(), &[("Off", "0"), ("10 s", "10"), ("30 s", "30"), ("1 min", "60"), ("5 min", "300")])),
                 row("Theme", "Colors of the app", set("theme", theme.into(), &[("Windows", "auto"), ("Light", "light"), ("Dark", "dark")])),
                 row("Keep running when closed", "The close button hides the app next to the clock, so alerts and idle usage keep working", flag("tray", false)),
-                row("Start with Windows", "Opens next to the clock when you sign in", vec![("Off".into(), Act::Startup(false), !self.startup), ("On".into(), Act::Startup(true), self.startup)]),
+                row("Start with Windows", "Opens next to the clock when you sign in", vec![(SWITCH.into(), Act::Startup, self.startup)]),
             ]),
             ("Limits and alerts", vec![
                 row("Month starts on day", "The day your data plan renews. Used by \"This month\", \"Last month\" and data limits.", vec![("\u{2212}".into(), Act::StartDay(-1), false), (day.to_string(), Act::StartDay(0), true), ("+".into(), Act::StartDay(1), false)]),
@@ -231,7 +241,15 @@ impl Ui {
             ("Mini speed window", vec![
                 row("Show it now", if self.hotkey { "Stays above other apps. Ctrl+Alt+N shows or hides it from anywhere. Drag to move, double-click to open the app." } else { "Stays above other apps. Another app already uses Ctrl+Alt+N, so switch it here or next to the clock." }, flag("mini", false)),
             ]),
-            ("Saved history", vec![row("Kept on this PC only", &since, vec![("Open folder".into(), Act::Folder, false)])]),
+            ("Blocked apps", if blocked.is_empty() { vec![row("None", "To block an app, open it in the Apps list and choose \"Block internet\".", vec![])] } else { blocked.iter().map(|p| {
+                let file = p.rsplit('\\').next().unwrap_or(p);
+                (file.to_string(), p.clone(), vec![(BUTTON.to_string() + "Allow internet", Act::Unblock(p.clone()), false)])
+            }).collect() }),
+            ("Updates", vec![
+                row("Tell me about new versions", "Asks GitHub once a day. Nothing about you or your usage is sent.", flag("updates", true)),
+                row(&format!("Version {}", update::MINE), if self.update_note.is_empty() { "Not checked yet" } else { &self.update_note }, vec![if self.update.is_some() { (BUTTON.to_string() + "Get it", Act::GetUpdate, false) } else { (BUTTON.to_string() + "Check now", Act::CheckUpdate, false) }]),
+            ]),
+            ("Saved history", vec![row("Kept on this PC only", &since, vec![(BUTTON.to_string() + "Open folder", Act::Folder, false)])]),
         ];
         const ROW: f32 = 60.0;
         let view = rect(x, 104.0, right - x + 14.0, h - 126.0);
@@ -247,13 +265,17 @@ impl Ui {
             for (i, (label, about, options)) in rows.into_iter().enumerate() {
                 if i > 0 { g.fill(rect(c.x + 23.0, y, c.w - 46.0, 1.0), 0.0, t.line) }
                 let widths: Vec<f32> = options.iter().map(|o| match o.0.chars().count() { 0..=2 => 40.0, 3..=5 => 54.0, 6..=8 => 70.0, _ => 96.0 }).collect();
-                let sw = if widths.is_empty() { 0.0 } else { widths.iter().sum::<f32>() + 6.0 };
+                let single = options.first().is_some_and(|o| o.0 == SWITCH || o.0.starts_with(BUTTON));
+                let sw = if single { if options[0].0 == SWITCH { 80.0 } else { 122.0 } } else if widths.is_empty() { 0.0 } else { widths.iter().sum::<f32>() + 6.0 };
                 let sr = rect(c.x + c.w - 23.0 - sw, y + 13.0, sw, 34.0);
                 let tw = sr.x - c.x - 39.0;
                 let two = s.wrapped_height(&about, text(12), tw) > 20.0;
                 g.text(s, &label, c.x + 23.0, y + if two { 5.0 } else { 12.0 }, tw, bold(14), t.ink, Align::Left);
                 g.wrap(s, &about, c.x + 23.0, y + if two { 24.0 } else { 32.0 }, tw, text(12), t.ink2);
-                if !options.is_empty() { self.switch(s, g, sr, &view, options.into_iter().zip(widths)) }
+                if single {
+                    let (label, act, on) = options.into_iter().next().unwrap();
+                    match label.strip_prefix(BUTTON) { Some(l) => self.button(s, g, sr, &view, l, act), None => self.toggle(s, g, sr, &view, act, on) }
+                } else if !options.is_empty() { self.switch(s, g, sr, &view, options.into_iter().zip(widths)) }
                 y += ROW;
             }
             y = c.y + c.h + 12.0;
@@ -262,6 +284,16 @@ impl Ui {
         y += 44.0;
         g.unclip();
         self.finish_panel(g, 1, view, y - y0);
+    }
+
+    /// An on/off switch, with the word next to it.
+    fn toggle(&mut self, s: &Shared, g: &Gfx, r: Rect, clip: &Rect, act: Act, on: bool) {
+        let t = self.theme();
+        let hot = self.zone(r, clip, act);
+        let p = rect(r.x + r.w - 44.0, r.y + (r.h - 24.0) / 2.0, 44.0, 24.0);
+        g.fill(p, 12.0, if on { GOOD } else if hot { t.ink2 } else { t.base });
+        g.fill(rect(if on { p.x + 23.0 } else { p.x + 3.0 }, p.y + 3.0, 18.0, 18.0), 9.0, WHITE);
+        g.text(s, if on { "On" } else { "Off" }, r.x, r.y + (r.h - 17.0) / 2.0, r.w - 53.0, text(13), if on { t.ink } else { t.ink2 }, Align::Right);
     }
 
     // ---- mini speed window ----
