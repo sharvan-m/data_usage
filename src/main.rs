@@ -2,6 +2,7 @@
 mod data;
 mod date;
 mod gfx;
+mod history;
 mod settings;
 mod ui;
 
@@ -9,9 +10,10 @@ use data::{Worker, ICON, WM_DATA};
 use gfx::{Gfx, Shared};
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::mpsc::{channel, Receiver};
-use ui::{Act, Ask, Period, Ui};
+use ui::{Act, Ask, Page, Period, Ui};
+use windows::Networking::Connectivity::{NetworkInformation, NetworkStatusChangedEventHandler};
 use windows::core::{w, Result, BOOL, GUID, HSTRING};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U;
@@ -22,20 +24,31 @@ use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::NetworkManagement::IpHelper::{ConvertInterfaceGuidToLuid, GetIfEntry2, MIB_IF_ROW2};
 use windows::Win32::System::Com::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Power::{CallNtPowerInformation, SystemExecutionState};
 use windows::Win32::System::Registry::*;
+use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::UI::Controls::{MARGINS, WM_MOUSELEAVE};
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
-use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const LIVE: usize = 1;
 const REFRESH: usize = 2;
 const GROW: usize = 3;
 const TEST: usize = 4;
+const TOTALS: usize = 5;
+const NET: usize = 6;
+const WM_NET: u32 = WM_APP + 4;
+const WM_EXPORT: u32 = WM_APP + 2;
+const WM_TRAY: u32 = WM_APP + 3;
+/// Sent by Windows when the taskbar restarts and has lost our icon.
+static TASKBAR: AtomicU32 = AtomicU32::new(0);
 
 struct State {
     ui: Ui,
+    window: HWND,
     msgs: Receiver<data::Msg>,
     shared: Shared,
     target: Option<(ID2D1HwndRenderTarget, Gfx)>,
@@ -43,6 +56,11 @@ struct State {
     grow_from: i64,
     animate: bool,
     theme: Option<bool>,
+    tip: String,
+    minimized: bool,
+    mini: Option<(HWND, ID2D1HwndRenderTarget, Gfx)>,
+    away: bool,
+    minutes: u32,
     demo: bool,
     leaving: bool,
     started: i64,
@@ -100,6 +118,49 @@ impl State {
         Ok(())
     }
 
+    fn is_dark(&self) -> bool { self.theme.or(self.ui.settings.theme()).unwrap_or_else(windows_is_dark) }
+
+    fn notify(&mut self, h: HWND) {
+        if self.test.is_some() { return }
+        let tip = self.ui.tip();
+        if tip != self.tip { tray(h, NIM_MODIFY, &tip, None); self.tip = tip }
+        let list = self.ui.alerts();
+        if !list.is_empty() { self.toast(h, "Data limit", &list.join("\n")) }
+        if let Some(n) = self.ui.weekly_note() { self.toast(h, "Weekly summary", &n) }
+    }
+    fn toast(&self, h: HWND, title: &str, text: &str) { if self.test.is_none() { tray(h, NIM_MODIFY, &self.tip, Some((title, text))) } }
+
+    /// Opens or closes the mini speed window to match the setting.
+    fn sync_mini(&mut self) {
+        let want = self.ui.settings.on("mini", false) && self.test.is_none();
+        match (&self.mini, want) {
+            (None, true) => self.mini = open_mini(&self.shared, self.ui.settings.get("miniPos")).ok(),
+            (Some(m), false) => { let w = m.0; self.mini = None; unsafe { let _ = DestroyWindow(w); } }
+            _ => {}
+        }
+    }
+
+    fn paint_mini(&mut self) {
+        let Some((h, hw, g)) = &self.mini else { return };
+        unsafe {
+            let mut r = RECT::default();
+            let _ = GetClientRect(*h, &mut r);
+            let k = GetDpiForWindow(*h).max(96) as f32;
+            let _ = hw.Resize(&D2D_SIZE_U { width: r.right as u32, height: r.bottom as u32 });
+            g.rt.SetDpi(k, k);
+            g.rt.BeginDraw();
+            self.ui.draw_mini(&self.shared, g, r.right as f32 * 96.0 / k, r.bottom as f32 * 96.0 / k);
+            if g.rt.EndDraw(None, None).is_err() { let w = *h; self.mini = None; let _ = DestroyWindow(w); }
+        }
+    }
+
+    /// Tells the reader when nobody has touched the PC for a while, and when someone is back.
+    fn watch_idle(&mut self) {
+        let quiet = idle_seconds();
+        let gone = quiet >= 300 && (self.away || !playing_video());
+        if gone != self.away { self.away = gone; self.ui.away(gone) }
+    }
+
     /// Starts the graph animation if a new view was asked for.
     fn after(&mut self, h: HWND) {
         if self.ui.grow == 0.0 && self.ui.ready() {
@@ -153,10 +214,27 @@ impl State {
                 let _ = self.picture(&dir.join("form.png"));
                 self.ui.run(Act::Limit);
                 self.ui.run(Act::Table);
+                self.ui.run(Act::Page(Page::Settings));
+                let _ = self.picture(&dir.join("settings.png"));
+                self.ui.run(Act::Page(Page::Overview));
+                self.ui.run(Act::Field(ui::SEARCH));
+                "we".chars().for_each(|c| self.ui.typed(c));
+                let _ = self.picture(&dir.join("search.png"));
+                self.ui.run(Act::ClearSearch);
+                say("export.csv", self.ui.csv().1);
                 if let Some(n) = self.ui.apps.get(1).map(|a| a.name.clone()) { self.ui.run(Act::App(n)); }
                 self.ui.mouse = (560.0, 420.0);
             }
-            6.. if self.ui.detail_ready() || step >= 60 => { if let Err(e) = self.picture(&dir.join("detail.png")) { say("error.txt", e.to_string()) } return true }
+            6.. if self.ui.detail_ready() || step >= 60 => {
+                if self.ui.page == Page::Overview {
+                    if let Err(e) = self.picture(&dir.join("detail.png")) { say("error.txt", e.to_string()) }
+                    self.ui.run(Act::Page(Page::Insights));
+                } else if self.ui.insights_ready() || step >= 90 {
+                    self.ui.mouse = (840.0, 590.0);
+                    let _ = self.picture(&dir.join("insights.png"));
+                    return true;
+                }
+            }
             _ => {}
         }
         self.test = Some((dir, step + 1));
@@ -164,11 +242,190 @@ impl State {
     }
 }
 
-fn ask(h: HWND, a: Ask) {
+fn put(to: &mut [u16], s: &str) {
+    let n = to.len() - 1;
+    for (a, b) in to[..n].iter_mut().zip(s.encode_utf16()) { *a = b }
+}
+
+/// Adds, changes or removes the icon next to the clock.
+fn tray(h: HWND, op: NOTIFY_ICON_MESSAGE, tip: &str, alert: Option<(&str, &str)>) {
+    unsafe {
+        let mut n = NOTIFYICONDATAW { cbSize: size_of::<NOTIFYICONDATAW>() as u32, hWnd: h, uID: 1, uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP, uCallbackMessage: WM_TRAY, ..Default::default() };
+        if let Ok(m) = GetModuleHandleW(None) {
+            let px = GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForWindow(h).max(96));
+            n.hIcon = LoadImageW(Some(m.into()), windows::core::PCWSTR(1 as _), IMAGE_ICON, px, px, LR_SHARED).map(|i| HICON(i.0)).unwrap_or_default();
+        }
+        put(&mut n.szTip, tip);
+        if let Some((title, a)) = alert {
+            n.uFlags |= NIF_INFO;
+            n.dwInfoFlags = NIIF_NONE;
+            put(&mut n.szInfoTitle, title);
+            put(&mut n.szInfo, a);
+        }
+        let _ = Shell_NotifyIconW(op, &n);
+    }
+}
+
+const RUN: windows::core::PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+
+fn run_line() -> HSTRING { HSTRING::from(format!("\"{}\" --tray", std::env::current_exe().unwrap_or_default().display())) }
+
+fn starts_with_windows() -> bool {
+    let mut buf = [0u16; 600];
+    let mut n = size_of_val(&buf) as u32;
+    let ok = unsafe { RegGetValueW(HKEY_CURRENT_USER, RUN, w!("DataUsage"), RRF_RT_REG_SZ, None, Some(buf.as_mut_ptr() as _), Some(&mut n)) }.0 == 0;
+    ok && String::from_utf16_lossy(&buf[..(n as usize / 2).saturating_sub(1)]) == run_line().to_string_lossy()
+}
+
+fn start_with_windows(on: bool) -> Result<()> {
+    unsafe {
+        if on {
+            let v: Vec<u16> = run_line().iter().copied().chain([0]).collect();
+            RegSetKeyValueW(HKEY_CURRENT_USER, RUN, w!("DataUsage"), REG_SZ.0, Some(v.as_ptr() as _), v.len() as u32 * 2).ok()
+        } else if starts_with_windows() { RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN, w!("DataUsage")).ok() } else { Ok(()) }
+    }
+}
+
+fn idle_seconds() -> u32 {
+    let mut i = LASTINPUTINFO { cbSize: size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+    unsafe { if GetLastInputInfo(&mut i).as_bool() { GetTickCount().wrapping_sub(i.dwTime) / 1000 } else { 0 } }
+}
+
+/// Video players ask Windows to keep the screen on, so someone is probably watching.
+fn playing_video() -> bool {
+    let mut s = 0u32;
+    let r = unsafe { CallNtPowerInformation(SystemExecutionState, None, 0, Some(&mut s as *mut u32 as _), 4) };
+    r.0 == 0 && s & 2 != 0
+}
+
+fn open_mini(shared: &Shared, pos: Option<&str>) -> Result<(HWND, ID2D1HwndRenderTarget, Gfx)> {
+    unsafe {
+        let inst: HINSTANCE = GetModuleHandleW(None)?.into();
+        let class = w!("DataUsageMini");
+        // Registering it again just fails, which is fine.
+        RegisterClassW(&WNDCLASSW { style: CS_DBLCLKS, lpfnWndProc: Some(mini_proc), hInstance: inst, lpszClassName: class, hCursor: LoadCursorW(None, IDC_ARROW)?, ..Default::default() });
+        let mut a = RECT::default();
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, Some(&mut a as *mut _ as _), Default::default())?;
+        let at = pos.and_then(|p| p.split_once(',')).and_then(|(x, y)| Some(POINT { x: x.parse().ok()?, y: y.parse().ok()? }))
+            .filter(|p| !MonitorFromPoint(POINT { x: p.x + 20, y: p.y + 20 }, MONITOR_DEFAULTTONULL).is_invalid());
+        let start = at.unwrap_or(POINT { x: a.right - 40, y: a.top + 40 });
+        let h = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, class, w!("Data Usage speed"), WS_POPUP, start.x, start.y, 10, 10, None, None, Some(inst), None)?;
+        let k = GetDpiForWindow(h).max(96) as f32 / 96.0;
+        let (w, t) = ((222.0 * k) as i32, (56.0 * k) as i32);
+        let x = if at.is_some() { start.x } else { a.right - w - 16 };
+        let round = DWMWCP_ROUND;
+        let _ = DwmSetWindowAttribute(h, DWMWA_WINDOW_CORNER_PREFERENCE, &round as *const _ as _, 4);
+        SetWindowPos(h, Some(HWND_TOPMOST), x, if at.is_some() { start.y } else { a.top + 16 }, w, t, SWP_NOACTIVATE | SWP_SHOWWINDOW)?;
+        let (hw, g) = shared.window(h, w as u32, t as u32)?;
+        Ok((h, hw, g))
+    }
+}
+
+extern "system" fn mini_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let with = |f: &mut dyn FnMut(&mut State)| STATE.with(|s| if let Ok(mut s) = s.try_borrow_mut() { if let Some(s) = s.as_mut() { f(s) } });
+    unsafe {
+        match m {
+            WM_PAINT => {
+                let mut ps = PAINTSTRUCT::default();
+                BeginPaint(h, &mut ps);
+                with(&mut |s| s.paint_mini());
+                let _ = EndPaint(h, &ps);
+            }
+            WM_ERASEBKGND => return LRESULT(1),
+            WM_NCHITTEST => return LRESULT(HTCAPTION as isize), // the whole window can be dragged
+            WM_NCLBUTTONDBLCLK => {
+                let mut main = None;
+                with(&mut |s| main = Some(s.window));
+                if let Some(w) = main { show(w) } // outside the borrow: showing it draws it
+            }
+            WM_NCRBUTTONUP => with(&mut |s| { let _ = s.ui.settings.set("mini", Some("0".into())); s.sync_mini() }),
+            WM_EXITSIZEMOVE => {
+                let mut r = RECT::default();
+                let _ = GetWindowRect(h, &mut r);
+                with(&mut |s| { let _ = s.ui.settings.set("miniPos", Some(format!("{},{}", r.left, r.top))); });
+            }
+            WM_DPICHANGED => {
+                let r = *(lp.0 as *const RECT);
+                let _ = SetWindowPos(h, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+                let _ = InvalidateRect(Some(h), None, false);
+            }
+            _ => return DefWindowProcW(h, m, wp, lp),
+        }
+        LRESULT(0)
+    }
+}
+
+fn set_refresh(h: HWND, secs: u32) { unsafe { if secs == 0 { let _ = KillTimer(Some(h), REFRESH); } else { SetTimer(Some(h), REFRESH, secs * 1000, None); } } }
+
+fn shown(h: HWND) -> bool { unsafe { IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() } }
+
+fn show(h: HWND) {
+    unsafe {
+        let _ = ShowWindow(h, if IsIconic(h).as_bool() { SW_RESTORE } else { SW_SHOW });
+        let _ = SetForegroundWindow(h);
+    }
+}
+
+fn menu(h: HWND) {
+    unsafe {
+        let Ok(m) = CreatePopupMenu() else { return };
+        let _ = AppendMenuW(m, MF_STRING, 1, w!("Open Data Usage"));
+        let _ = AppendMenuW(m, MF_STRING, 3, w!("Mini speed window"));
+        let _ = AppendMenuW(m, MF_STRING, 2, w!("Exit"));
+        let _ = SetMenuDefaultItem(m, 1, 0);
+        let mut p = POINT::default();
+        let _ = GetCursorPos(&mut p);
+        let _ = SetForegroundWindow(h); // or the menu wouldn't close when clicking elsewhere
+        let pick = TrackPopupMenu(m, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON, p.x, p.y, None, h, None).0;
+        let _ = DestroyMenu(m);
+        match pick { 1 => show(h), 3 => { let _ = PostMessageW(Some(h), WM_HOTKEY, WPARAM(1), LPARAM(0)); } 2 => { let _ = DestroyWindow(h); } _ => {} }
+    }
+}
+
+/// Asks where to save the current view. Ok(None) means the person cancelled.
+fn export(h: HWND, name: &str, text: &str) -> std::result::Result<Option<String>, String> {
+    let path = unsafe {
+        let pick = || -> Result<Option<String>> {
+            let d: IFileSaveDialog = CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER)?;
+            d.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: w!("Spreadsheet (CSV)"), pszSpec: w!("*.csv") }])?;
+            d.SetDefaultExtension(w!("csv"))?;
+            d.SetFileName(&HSTRING::from(name))?;
+            if let Err(e) = d.Show(Some(h)) { return if e.code() == ERROR_CANCELLED.to_hresult() { Ok(None) } else { Err(e) } }
+            let p = d.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;
+            let s = p.to_string().unwrap_or_default();
+            CoTaskMemFree(Some(p.0 as _));
+            Ok(Some(s))
+        };
+        pick().map_err(|e| e.message().to_string())?
+    };
+    let Some(p) = path else { return Ok(None) };
+    std::fs::write(&p, text).map_err(|e| e.to_string())?;
+    Ok(Some(p))
+}
+
+fn ask(st: &mut State, h: HWND, a: Ask) {
     // Posted, not called: these come back into the window procedure.
     let sys = |c: u32| unsafe { let _ = PostMessageW(Some(h), WM_SYSCOMMAND, WPARAM(c as usize), LPARAM(0)); };
     match a {
         Ask::Nothing => {}
+        Ask::Changed => {
+            set_refresh(h, st.ui.settings.refresh());
+            st.ui.dark = st.is_dark();
+            dark_frame(h, st.ui.dark);
+            st.sync_mini();
+        }
+        Ask::Folder => {
+            let dir = std::env::current_exe().ok().and_then(|p| p.parent().map(HSTRING::from));
+            if let Some(d) = dir { unsafe { ShellExecuteW(None, w!("open"), &d, None, None, SW_SHOWNORMAL); } }
+        }
+        Ask::Startup(on) => {
+            if st.demo { st.ui.startup = on; return }
+            st.ui.help = start_with_windows(on).err().map_or(String::new(), |e| format!("Couldn't change this: {}", e.message()));
+            st.ui.startup = starts_with_windows();
+            if st.ui.startup { let _ = st.ui.settings.set("tray", Some("1".into())); }
+        }
+        // Posted, so the dialog's own message loop runs while nothing here is borrowed.
+        Ask::Export => unsafe { let _ = PostMessageW(Some(h), WM_EXPORT, WPARAM(0), LPARAM(0)); },
         Ask::WinSettings => unsafe { ShellExecuteW(None, w!("open"), w!("ms-settings:datausage"), None, None, SW_SHOWNORMAL); },
         Ask::Min => sys(SC_MINIMIZE),
         Ask::Max => sys(if unsafe { IsZoomed(h) }.as_bool() { SC_RESTORE } else { SC_MAXIMIZE }),
@@ -189,16 +446,41 @@ fn handle(st: &mut State, h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> Option<LRE
         WM_ERASEBKGND => Some(LRESULT(1)),
         WM_DATA => {
             while let Ok(x) = st.msgs.try_recv() { st.ui.receive(x) }
+            st.notify(h);
             st.after(h);
             done
+        }
+        WM_HOTKEY => {
+            let on = !st.ui.settings.on("mini", false);
+            let _ = st.ui.settings.set("mini", Some(if on { "1" } else { "0" }.into()));
+            st.sync_mini();
+            redraw(h);
+            done
+        }
+        // The connection changed. Windows says so several times in a row, so wait for it to settle.
+        WM_NET => { unsafe { SetTimer(Some(h), NET, 1500, None); } done }
+        WM_SHOWWINDOW => {
+            // Hidden next to the clock: let go of the picture memory, and catch up when shown again.
+            if wp.0 == 0 { st.target = None } else if st.ui.settings.refresh() > 0 { st.ui.auto() }
+            None
         }
         WM_TIMER => {
             match wp.0 {
                 LIVE => {
-                    if !st.demo { let c = counters(st.ui.snap.adapter); st.ui.tick(c) }
+                    if !st.demo {
+                        let c = counters(st.ui.snap.adapter);
+                        if let Some(n) = st.ui.tick(c) { st.toast(h, "Hotspot", &n) }
+                        st.watch_idle();
+                    }
+                    if let Some(m) = &st.mini { unsafe { let _ = InvalidateRect(Some(m.0), None, false); } }
                     if !unsafe { IsIconic(h) }.as_bool() { unsafe { let _ = InvalidateRect(Some(h), None, false); } }
                 }
-                REFRESH => if !unsafe { IsIconic(h) }.as_bool() { st.ui.load(true) },
+                REFRESH => if shown(h) { st.ui.auto() },
+                TOTALS => {
+                    st.minutes += 1;
+                    if !shown(h) && st.test.is_none() && (st.mini.is_some() || st.minutes % 5 == 0) { st.ui.check_totals() }
+                }
+                NET => { unsafe { let _ = KillTimer(Some(h), NET); } st.ui.check_totals() }
                 GROW => {
                     st.ui.grow = ((date::now() - st.grow_from) as f32 / 10_000.0 / ui::GROW_MS).max(0.001);
                     if st.ui.grow >= 1.0 { unsafe { let _ = KillTimer(Some(h), GROW); } }
@@ -224,7 +506,7 @@ fn handle(st: &mut State, h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> Option<LRE
         WM_MOUSELEAVE => { st.leaving = false; st.ui.mouse = (-1.0, -1.0); redraw(h); done }
         WM_LBUTTONDOWN => {
             let p = st.point(lp);
-            if st.ui.press(p) { unsafe { SetCapture(h); } } else { let a = st.ui.click(p); ask(h, a) }
+            if st.ui.press(p) { unsafe { SetCapture(h); } } else { let a = st.ui.click(p); ask(st, h, a) }
             st.after(h);
             done
         }
@@ -234,8 +516,10 @@ fn handle(st: &mut State, h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> Option<LRE
             let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
             match VIRTUAL_KEY(wp.0 as u16) {
                 VK_TAB => st.ui.tab(shift),
-                VK_RETURN => { let a = st.ui.enter(); ask(h, a) }
+                VK_RETURN => { let a = st.ui.enter(); ask(st, h, a) }
                 VK_F5 => st.ui.load(true),
+                VK_F if unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0 && st.ui.page == Page::Overview => { st.ui.run(Act::Field(ui::SEARCH)); }
+                VK_ESCAPE => { st.ui.run(if st.ui.page == Page::Overview { Act::ClearSearch } else { Act::Page(Page::Overview) }); }
                 VK_DOWN => st.ui.scroll(2, 40.0),
                 VK_UP => st.ui.scroll(2, -40.0),
                 VK_NEXT => st.ui.scroll(1, 300.0),
@@ -251,7 +535,14 @@ fn handle(st: &mut State, h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> Option<LRE
             unsafe { SetCursor(LoadCursorW(None, c).ok()); }
             Some(LRESULT(1))
         }
-        WM_SIZE => { st.ui.maximized = wp.0 as u32 == SIZE_MAXIMIZED; redraw(h); done }
+        WM_SIZE => { 
+            let small = wp.0 as u32 == SIZE_MINIMIZED;
+            if st.minimized && !small && st.ui.settings.refresh() > 0 { st.ui.auto() }
+            st.minimized = small;
+            st.ui.maximized = wp.0 as u32 == SIZE_MAXIMIZED;
+            redraw(h);
+            done
+        }
         WM_DPICHANGED => {
             st.scale = (wp.0 & 0xffff) as f32 / 96.0;
             let r = unsafe { *(lp.0 as *const RECT) };
@@ -261,7 +552,7 @@ fn handle(st: &mut State, h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> Option<LRE
             done
         }
         WM_SETTINGCHANGE => {
-            st.ui.dark = st.theme.unwrap_or_else(windows_is_dark);
+            st.ui.dark = st.is_dark();
             dark_frame(h, st.ui.dark);
             redraw(h);
             None
@@ -305,7 +596,24 @@ extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 (*(lp.0 as *mut MINMAXINFO)).ptMinTrackSize = POINT { x: (1020.0 * s) as i32, y: (600.0 * s) as i32 };
                 return LRESULT(0);
             }
-            WM_DESTROY => { PostQuitMessage(0); return LRESULT(0) }
+            WM_CLOSE => {
+                let keep = STATE.with(|s| s.try_borrow().is_ok_and(|s| s.as_ref().is_some_and(|s| s.ui.settings.on("tray", false) || s.mini.is_some())));
+                if keep { let _ = ShowWindow(h, SW_HIDE); } else { let _ = DestroyWindow(h); }
+                return LRESULT(0);
+            }
+            WM_TRAY => {
+                match lp.0 as u32 { WM_LBUTTONUP | NIN_BALLOONUSERCLICK => show(h), WM_RBUTTONUP => menu(h), _ => {} }
+                return LRESULT(0);
+            }
+            WM_EXPORT => {
+                let Some((name, text)) = STATE.with(|s| s.try_borrow().ok().and_then(|s| s.as_ref().map(|s| s.ui.csv()))) else { return LRESULT(0) };
+                let said = match export(h, &name, &text) { Ok(None) => return LRESULT(0), Ok(Some(p)) => format!("Saved to {p}"), Err(e) => format!("Couldn't save: {e}") };
+                STATE.with(|s| if let Ok(mut s) = s.try_borrow_mut() { if let Some(s) = s.as_mut() { s.ui.say(said) } });
+                redraw(h);
+                return LRESULT(0);
+            }
+            _ if m != 0 && m == TASKBAR.load(Relaxed) => { tray(h, NIM_ADD, "Data Usage", None); return LRESULT(0) }
+            WM_DESTROY => { tray(h, NIM_DELETE, "", None); PostQuitMessage(0); return LRESULT(0) }
             _ => {}
         }
         let r = STATE.with(|s| match s.try_borrow_mut() { Ok(mut s) => s.as_mut().and_then(|s| handle(s, h, m, wp, lp)), Err(_) => None });
@@ -320,14 +628,14 @@ fn arg(name: &str) -> Option<String> {
 
 fn start() -> Result<()> {
     let demo = std::env::args().any(|a| a == "--demo");
+    let in_tray = std::env::args().any(|a| a == "--tray");
     let test = arg("--test").map(PathBuf::from);
     unsafe {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
         let class = w!("DataUsageWindow");
         if !demo && test.is_none() {
             if let Ok(h) = FindWindowW(class, None) {
-                if IsIconic(h).as_bool() { let _ = ShowWindow(h, SW_RESTORE); }
-                let _ = SetForegroundWindow(h);
+                if !in_tray { show(h) }
                 return Ok(());
             }
         }
@@ -344,32 +652,47 @@ fn start() -> Result<()> {
         let _ = DwmExtendFrameIntoClientArea(h, &MARGINS { cyTopHeight: 1, ..Default::default() });
 
         let theme = arg("--theme").map(|t| t == "dark");
-        let dark = theme.unwrap_or_else(windows_is_dark);
-        dark_frame(h, dark);
         // Demo runs never touch the saved settings.
         let path = std::env::current_exe().ok().map(|p| p.with_file_name("settings.txt"));
         let mut settings = settings::Settings::load(if demo { None } else { path });
         if demo { let _ = settings.set("limit:", Some("120".into())); }
+        let dark = theme.or(settings.theme()).unwrap_or_else(windows_is_dark);
+        dark_frame(h, dark);
+        let (every, keep) = (settings.refresh(), settings.on("tray", false));
         let (out, msgs) = channel();
         let (cmds, inbox) = channel();
         let latest = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
-        let worker = Worker { out, window: h.0 as usize, latest: latest.clone(), known: settings.networks(), demo, profiles: Default::default(), active: vec![], days: Default::default(), apps: Default::default(), infos: Default::default() };
-        std::thread::spawn(move || worker.run(inbox));
+        let (seen, known, window) = (latest.clone(), settings.networks(), h.0 as usize);
+        let saved = std::env::current_exe().ok().map(|p| p.with_file_name("history.txt"));
+        std::thread::spawn(move || Worker::new(out, window, seen, demo, saved, known).run(inbox));
         let mut ui = Ui::new(settings, dark, cmds, latest);
         ui.logo = logo(inst);
-        ui.period = match arg("--period").as_deref() { Some("today") => Period::Today, Some("7") => Period::Week, Some("cycle") => Period::Cycle, _ => Period::Month };
+        ui.startup = !demo && starts_with_windows();
+        ui.period = match arg("--period").as_deref() { Some("today") => Period::Today, Some("7") => Period::Week, Some("cycle") => Period::Cycle, Some("last") => Period::Last, Some("all") => Period::All, _ => Period::Month };
         if let Some(n) = arg("--net") { ui.net = n }
         if demo { ui.demo_speeds() }
         let mut animate = BOOL(1);
         let _ = SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some(&mut animate as *mut _ as _), Default::default());
         ui.load(false);
         let hidden = test.is_some();
-        let mut st = State { ui, msgs, shared: Shared::new()?, target: None, scale, grow_from: 0, animate: animate.as_bool(), theme, demo, leaving: false, started: date::now(), test: test.map(|t| (t, 0)) };
+        let mut st = State { ui, msgs, shared: Shared::new()?, target: None, scale, grow_from: 0, animate: animate.as_bool(), theme, window: h, tip: String::new(), minimized: false, mini: None, away: false, minutes: 0, demo, leaving: false, started: date::now(), test: test.map(|t| (t, 0)) };
         st.after(h);
         STATE.with(|s| *s.borrow_mut() = Some(st));
         SetTimer(Some(h), LIVE, 1000, None);
-        SetTimer(Some(h), REFRESH, 120_000, None);
-        if hidden { SetTimer(Some(h), TEST, 500, None); } else { let _ = ShowWindow(h, SW_SHOWNORMAL); }
+        set_refresh(h, every);
+        SetTimer(Some(h), TOTALS, 60_000, None);
+        if hidden { SetTimer(Some(h), TEST, 500, None); } else {
+            TASKBAR.store(RegisterWindowMessageW(w!("TaskbarCreated")), Relaxed);
+            tray(h, NIM_ADD, "Data Usage", None);
+            let key = RegisterHotKey(Some(h), 1, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_N.0 as u32).is_ok();
+            STATE.with(|s| if let Some(s) = s.borrow_mut().as_mut() { s.ui.hotkey = key; s.sync_mini() });
+            if !demo {
+                let to = h.0 as isize;
+                // Kept for as long as the app runs; dropping it would stop the messages.
+                std::mem::forget(NetworkInformation::NetworkStatusChanged(&NetworkStatusChangedEventHandler::new(move |_| PostMessageW(Some(HWND(to as _)), WM_NET, WPARAM(0), LPARAM(0)))));
+            }
+            if !(in_tray && keep) { let _ = ShowWindow(h, SW_SHOWNORMAL); }
+        }
         let mut m = MSG::default();
         while GetMessageW(&mut m, None, 0, 0).as_bool() {
             let _ = TranslateMessage(&m);

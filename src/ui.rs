@@ -1,15 +1,18 @@
 //! What the window shows and how it reacts. Everything is laid out again on each draw.
-use crate::data::{total, App, Bytes, Cmd, Days, Msg, Snapshot};
+mod pages;
+use crate::data::{total, App, Bytes, Cmd, Days, Insights, Msg, Snapshot};
 use crate::date;
 use crate::gfx::{bold, rect, symbol, text, title, Align, Font, Gfx, Rect, Shared};
 use crate::settings::Settings;
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
 
 const GB: f64 = 1073741824.0;
 const MB: f64 = 1048576.0;
+/// `typing` value for the app search box; 0 and 1 are the limit form.
+pub const SEARCH: usize = 2;
 const SIDE: f32 = 248.0;
 pub const CAPTION: f32 = 36.0;
 pub const GROW_MS: f32 = 350.0;
@@ -24,13 +27,15 @@ const LIGHT: Theme = Theme { page: 0xfff4f5f8, side: 0xffffffff, card: 0xfffffff
 const DARK: Theme = Theme { page: 0xff0e0f12, side: 0xff131519, card: 0xff17191e, ink: 0xfff1f2f4, ink2: 0xff9a9fa8, grid: 0xff282b32, base: 0xff444953, line: 0x14ffffff, hover: 0xff20232a, sel: 0xff232a36, down: 0xff338ced, up: 0xffe76624 };
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Period { Today, Week, Month, Cycle }
+pub enum Period { Today, Week, Month, Cycle, Last, All }
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Page { Overview, Insights, Settings }
 
 #[derive(Clone, PartialEq, Debug)]
-pub enum Act { Period(Period), Net(String), Table, Limit, Field(usize), Save, App(String), Refresh, WinSettings, Min, Max, Close }
+pub enum Act { Period(Period), Net(String), Table, Limit, Field(usize), Save, App(String), Refresh, WinSettings, Page(Page), Week(i64), StartDay(i32), Hotspot(&'static str), Folder, Set(&'static str, &'static str), Startup(bool), Export, ClearSearch, Min, Max, Close }
 
 /// Things only the window itself can do.
-pub enum Ask { Nothing, WinSettings, Min, Max, Close }
+pub enum Ask { Nothing, WinSettings, Changed, Startup(bool), Export, Folder, Min, Max, Close }
 
 struct Zone { r: Rect, act: Act }
 #[derive(Default, Clone, Copy)]
@@ -50,7 +55,15 @@ pub struct Ui {
     pub fields: [String; 2],
     pub help: String,
     pub focus: Option<usize>,
-    hours: HashMap<String, Vec<Bytes>>,
+    pub startup: bool,
+    /// Whether Ctrl+Alt+N could be claimed; another app may already have it.
+    pub hotkey: bool,
+    pub search: String,
+    pub page: Page,
+    week: i64,
+    insights: Option<Insights>,
+    session: Option<pages::Session>,
+    loading: bool,
     status: String,
     table: bool,
     limit_open: bool,
@@ -87,15 +100,21 @@ fn nice_max(v: f64) -> f64 {
     [1.0, 2.0, 4.0, 5.0, 10.0].iter().find(|m| x <= **m * p).unwrap_or(&10.0) * p * unit
 }
 
+/// One CSV value. A leading = + - @ would run as a formula, and anyone nearby can name a Wi-Fi network.
+fn cell(s: &str) -> String {
+    let s = if s.starts_with(['=', '+', '-', '@']) { format!("'{s}") } else { s.to_string() };
+    if s.contains([',', '"', '\n', '\r']) { format!("\"{}\"", s.replace('"', "\"\"")) } else { s }
+}
+
 fn sum(days: &Days, from: i64, to: i64) -> Bytes { days.range(from..=to.max(from)).fold((0, 0), |a, (_, b)| (a.0 + b.0, a.1 + b.1)) }
 
-struct Bucket { label: String, tip: String, b: Bytes }
+struct Bucket { key: String, label: String, tip: String, b: Bytes }
 
 impl Ui {
     pub fn new(settings: Settings, dark: bool, cmds: Sender<Cmd>, latest: Arc<AtomicU32>) -> Self {
         Self {
             settings, dark, maximized: false, period: Period::Month, net: String::new(), snap: Default::default(), apps: vec![], loaded: false, grow: 1.0, logo: None,
-            fields: Default::default(), help: String::new(), focus: None, hours: Default::default(), status: "Reading from Windows...".into(), table: false, limit_open: false, typing: None,
+            fields: Default::default(), help: String::new(), focus: None, startup: false, hotkey: true, search: String::new(), page: Page::Overview, week: date::monday(date::today()) - 7, insights: None, session: None, loading: false, status: "Reading from Windows...".into(), table: false, limit_open: false, typing: None,
             open: None, detail: None, speeds: Default::default(), counters: None, mouse: (-1.0, -1.0), zones: vec![], panels: Default::default(), chart: Rect::default(), live: Default::default(), drag: None, cmds, latest,
         }
     }
@@ -109,19 +128,43 @@ impl Ui {
         if s > t { date::add_month(s, -1) } else { s }
     }
 
-    fn from(&self) -> i64 {
+    /// First and last day of the chosen period.
+    fn range(&self) -> (i64, i64) {
         let t = date::today();
-        match self.period { Period::Today => t, Period::Week => t - 6, Period::Month => t - 29, Period::Cycle => self.cycle_start() }
+        let c = self.cycle_start();
+        match self.period {
+            Period::Today => (t, t),
+            Period::Week => (t - 6, t),
+            Period::Month => (t - 29, t),
+            Period::Cycle => (c, t),
+            Period::Last => (date::add_month(c, -1), c - 1),
+            Period::All => (self.since().min(t), t),
+        }
     }
+
+    /// The first day in the saved history.
+    fn since(&self) -> i64 { self.snap.nets.iter().filter_map(|n| n.1.keys().next()).min().copied().unwrap_or(i64::MAX) }
+    fn nets_sum(&self, net: &str, from: i64, to: i64) -> Bytes { self.sum(net, from, to) }
 
     fn sum(&self, net: &str, from: i64, to: i64) -> Bytes {
         self.snap.nets.iter().filter(|n| net.is_empty() || n.0 == net).fold((0, 0), |a, n| { let b = sum(&n.1, from, to); (a.0 + b.0, a.1 + b.1) })
     }
 
-    pub fn load(&mut self, refresh: bool) {
+    pub fn load(&mut self, refresh: bool) { self.request(refresh, false) }
+
+    /// Automatic refresh: skipped while an earlier read is still going, so they never pile up.
+    pub fn auto(&mut self) { if !self.loading { self.request(true, true) } }
+    pub fn away(&self, gone: bool) { let _ = self.cmds.send(Cmd::Away(gone)); }
+    pub fn check_totals(&self) { let _ = self.cmds.send(Cmd::Totals); }
+    pub fn say(&mut self, s: String) { self.status = s }
+
+    fn request(&mut self, refresh: bool, quiet: bool) {
+        self.loading = true;
         let id = self.latest.fetch_add(1, Ordering::Relaxed) + 1;
         if !refresh { self.grow = 0.0; self.loaded = false; self.apps.clear() }
-        let _ = self.cmds.send(Cmd::Load { id, from: self.from(), net: self.net.clone(), refresh });
+        let (mut from, to) = self.range();
+        if self.period == Period::All { from = 0 } // the reader knows how far back it goes
+        let _ = self.cmds.send(Cmd::Load { id, from, to, net: self.net.clone(), refresh, quiet });
     }
 
     fn ask_detail(&mut self) {
@@ -138,28 +181,26 @@ impl Ui {
                 self.snap = s;
                 if !self.net.is_empty() && !self.snap.nets.iter().any(|n| n.0 == self.net) { self.net.clear(); self.load(false) }
             }
-            Msg::Hours(h) => self.hours = h,
-            Msg::Apps(id, a) => if id == self.latest.load(Ordering::Relaxed) { self.apps = a; self.loaded = true; self.ask_detail() },
+            Msg::Apps(id, a) => if id == self.latest.load(Ordering::Relaxed) { self.apps = a; self.loaded = true; self.ask_detail(); self.ask_insights() },
+            Msg::Insights(i) => self.insights = Some(i),
+            Msg::Idle(id) => if id == self.latest.load(Ordering::Relaxed) { self.loading = false },
             Msg::Detail(app, d) => self.detail = Some((app, d)),
-            Msg::Known(found) => {
-                for n in self.settings.networks() { if !found.contains(&n) { let _ = self.settings.set(&format!("net:{n}"), None); } }
-                let new = found.iter().any(|n| !self.snap.nets.iter().any(|x| x.0 == *n));
-                for n in found { let _ = self.settings.set(&format!("net:{n}"), Some("1".into())); }
-                if new { self.load(true) }
-            }
         }
     }
 
-    /// Called every second with the adapter's byte counters.
-    pub fn tick(&mut self, now: Option<(u64, u64)>) {
-        let Some((d, u)) = now else { self.counters = None; return };
+    /// Called every second with the adapter's byte counters. Returns a hotspot message when one is due.
+    pub fn tick(&mut self, now: Option<(u64, u64)>) -> Option<String> {
+        let Some((d, u)) = now else { self.counters = None; return None };
+        let mut used = 0;
         let t = date::now();
         if let Some((d0, u0, t0)) = self.counters {
             let s = ((t - t0) as f64 / 1e7).max(0.2);
             self.speeds.push_back((d.saturating_sub(d0) as f64 / s, u.saturating_sub(u0) as f64 / s));
+            used = d.saturating_sub(d0) + u.saturating_sub(u0);
             if self.speeds.len() > 60 { self.speeds.pop_front(); }
         }
         self.counters = Some((d, u, t));
+        self.count_session(used)
     }
 
     pub fn demo_speeds(&mut self) {
@@ -170,8 +211,9 @@ impl Ui {
     // ---- input ----
 
     pub fn hit(&self, p: (f32, f32)) -> Option<usize> { self.zones.iter().rposition(|z| z.r.has(p)) }
+    pub fn insights_ready(&self) -> bool { self.insights.is_some() }
     pub fn detail_ready(&self) -> bool { self.detail.as_ref().map(|d| &d.0) == self.open.as_ref() }
-    pub fn in_chart(&self, p: (f32, f32)) -> bool { !self.table && self.chart.has(p) }
+    pub fn in_chart(&self, p: (f32, f32)) -> bool { (self.page != Page::Overview || !self.table) && self.chart.has(p) }
 
     fn thumb(&self, i: usize) -> Option<Rect> {
         let p = &self.panels[i];
@@ -218,12 +260,17 @@ impl Ui {
     }
 
     pub fn enter(&mut self) -> Ask {
-        if self.typing.is_some() { return self.run(Act::Save) }
+        match self.typing { Some(SEARCH) => return Ask::Nothing, Some(_) => return self.run(Act::Save), None => {} }
         match self.focus.and_then(|i| self.zones.get(i)).map(|z| z.act.clone()) { Some(a) => self.run(a), None => Ask::Nothing }
     }
 
     pub fn typed(&mut self, c: char) {
         let Some(f) = self.typing else { return };
+        if f == SEARCH {
+            if c == '\u{8}' { self.search.pop(); } else if !c.is_control() && self.search.chars().count() < 40 { self.search.push(c) }
+            self.panels[2].scroll = 0.0;
+            return;
+        }
         if c == '\u{8}' { self.fields[f].pop(); }
         else if (c.is_ascii_digit() || (c == '.' && f == 0)) && self.fields[f].len() < 7 { self.fields[f].push(c) }
     }
@@ -232,7 +279,10 @@ impl Ui {
         if !matches!(a, Act::Field(_)) { self.typing = None }
         match a {
             Act::Period(p) => { self.period = p; self.panels[2].scroll = 0.0; self.load(false) }
-            Act::Net(n) => { self.net = n; self.limit_open = false; self.panels[2].scroll = 0.0; self.load(false) }
+            Act::Net(n) => {
+                if self.page == Page::Settings { self.page = Page::Overview }
+                self.net = if self.net == n { String::new() } else { n }; // a second click goes back to all
+                self.limit_open = false; self.panels[2].scroll = 0.0; self.load(false) }
             Act::Table => self.table = !self.table,
             Act::Limit => {
                 self.limit_open = !self.limit_open;
@@ -245,6 +295,28 @@ impl Ui {
             Act::Save => self.save(),
             Act::App(n) => { self.open = if self.open.as_ref() == Some(&n) { None } else { Some(n) }; self.ask_detail() }
             Act::Refresh => self.load(true),
+            Act::ClearSearch => self.search.clear(),
+            Act::Page(p) => {
+                self.page = p;
+                self.limit_open = false;
+                self.help.clear();
+                self.panels[1].scroll = 0.0;
+                self.ask_insights();
+            }
+            Act::Week(n) => { self.week = (self.week + 7 * n).clamp(date::monday(self.since().min(date::today())), date::monday(date::today())); self.ask_insights() }
+            Act::StartDay(n) => {
+                let d = (self.settings.cycle_day() as i32 + n).clamp(1, 28);
+                let _ = self.settings.set("cycleDay", Some(d.to_string()));
+                if matches!(self.period, Period::Cycle | Period::Last) { self.load(false) }
+            }
+            Act::Hotspot(v) => if let Some(n) = &self.snap.current { let _ = self.settings.set(&format!("hotspot:{n}"), (v != "auto").then(|| v.into())); }
+            Act::Folder => return Ask::Folder,
+            Act::Set(k, v) => {
+                self.help = self.settings.set(k, Some(v.into())).err().map_or(String::new(), |e| format!("Couldn't save: {e}"));
+                return Ask::Changed;
+            }
+            Act::Startup(on) => return Ask::Startup(on),
+            Act::Export => return Ask::Export,
             Act::WinSettings => return Ask::WinSettings,
             Act::Min => return Ask::Min,
             Act::Max => return Ask::Max,
@@ -266,20 +338,63 @@ impl Ui {
             self.help = format!("Couldn't save: {e}");
             return;
         }
+        let _ = self.settings.set(&format!("alert:{}", self.net), None); // a new limit warns afresh
         self.limit_open = false;
-        if self.period == Period::Cycle { self.load(false) }
+        if matches!(self.period, Period::Cycle | Period::Last) { self.load(false) }
     }
 
     fn who(&self) -> &str { if self.net.is_empty() { "all networks together" } else { &self.net } }
+
+    fn used(&self, net: &str) -> u64 { total(self.sum(net, self.cycle_start(), date::today())) }
+
+    /// Limits that have just passed 80% or 100%. Each is reported once per cycle, even after a restart.
+    pub fn alerts(&mut self) -> Vec<String> {
+        let mut out = Vec::new();
+        if !self.ready() || !self.settings.on("alerts", true) { return out }
+        let cycle = self.cycle_start();
+        for net in self.settings.limits() {
+            let (used, lim) = (self.used(&net), self.settings.limit(&net));
+            if lim <= 0.0 { continue }
+            let share = used as f64 / (lim * GB);
+            let level = if share >= 1.0 { 100 } else if share >= 0.8 { 80 } else { continue };
+            if self.settings.alerted(&net).is_some_and(|(c, l)| c == cycle && l >= level) { continue }
+            let _ = self.settings.set(&format!("alert:{net}"), Some(format!("{cycle}:{level}")));
+            let who = if net.is_empty() { "All networks" } else { &net };
+            out.push(format!("{who}: {} of {} GB used ({:.0}%). Resets {}.", sz(used), short_num(lim), share * 100.0, date::short(date::add_month(cycle, 1))));
+        }
+        out
+    }
+
+    pub fn tip(&self) -> String {
+        if self.ready() { format!("Data Usage\nToday: {}", sz(total(self.sum("", date::today(), i64::MAX)))) } else { "Data Usage".into() }
+    }
+
+    /// The current view as a spreadsheet, with a suggested file name.
+    pub fn csv(&self) -> (String, String) {
+        let (from, to) = self.range();
+        let mb = |b: u64| format!("{:.2}", b as f64 / MB);
+        let mut t = String::from("\u{feff}Type,Name,Downloaded (MB),Uploaded (MB),Total (MB)\r\n");
+        let mut row = |kind: &str, name: &str, b: Bytes| t += &format!("{kind},{},{},{},{}\r\n", cell(name), mb(b.0), mb(b.1), mb(total(b)));
+        let kind = if self.period == Period::Today { "Hour" } else if self.by_month() { "Month" } else { "Day" };
+        for (i, b) in self.buckets().iter().enumerate() { if self.period != Period::Today || i <= date::hour() { row(kind, &b.key, b.b) } }
+        for a in &self.apps { row("App", &a.name, a.use_) }
+        let who = if self.net.is_empty() { "all networks" } else { &self.net };
+        let name: String = format!("Data usage {who} {} to {}.csv", date::iso(from), date::iso(to)).chars().map(|c| if c.is_control() || "\\/:*?\"<>|".contains(c) { '_' } else { c }).collect();
+        (name, t)
+    }
 
     pub fn limit_text(&self) -> (f64, String) {
         let lim = self.settings.limit(&self.net);
         if lim <= 0.0 { return (-1.0, format!("No limit set for {}.", self.who())) }
         let from = self.cycle_start();
-        let used = total(self.sum(&self.net, from, date::today()));
+        let used = self.used(&self.net);
         let share = used as f64 / (lim * GB);
         let state = if share >= 1.0 { "\u{26a0} Over the limit: " } else if share >= 0.8 { "\u{26a0} Close to the limit: " } else { "\u{2713} " };
-        (share, format!("{state}{} of {} GB used ({:.0}%) for {} since {}. Resets {}.", sz(used), short_num(lim), share * 100.0, self.who(), date::short(from), date::short(date::add_month(from, 1))))
+        let end = date::add_month(from, 1);
+        let days = date::today() - from + 1;
+        // Too early in the cycle, one busy day would make the estimate silly.
+        let pace = if days >= 3 { format!(" At this pace: about {} by then.", size(used as f64 / days as f64 * (end - from) as f64)) } else { String::new() };
+        (share, format!("{state}{} of {} GB used ({:.0}%) for {} since {}. Resets {}.{pace}", sz(used), short_num(lim), share * 100.0, self.who(), date::short(from), date::short(end)))
     }
 
     // ---- drawing ----
@@ -316,35 +431,11 @@ impl Ui {
         let all = rect(0.0, 0.0, w, h);
         self.zones.clear();
         g.fill(all, 0.0, t.page);
-        let from = self.from();
-        self.draw_side(s, g, h, from);
+        self.draw_side(s, g, h);
 
         let x = SIDE + 24.0;
         let right = w - 24.0;
-        // period switch
-        let widths = [66.0, 66.0, 74.0, 87.0];
-        let sw = widths.iter().sum::<f32>() + 6.0;
-        let sr = rect(right - sw, 46.0, sw, 37.0);
-        g.fill(sr, 11.0, t.card);
-        g.outline(sr, 11.0, 1.0, t.line);
-        let mut px = sr.x + 3.0;
-        for ((p, name), pw) in [(Period::Today, "Today"), (Period::Week, "7 days"), (Period::Month, "30 days"), (Period::Cycle, "This cycle")].into_iter().zip(widths) {
-            let r = rect(px, sr.y + 3.0, pw, 31.0);
-            let hot = self.zone(r, &all, Act::Period(p));
-            let on = self.period == p;
-            if on { g.fill(r, 8.0, ACCENT) }
-            g.text(s, name, r.x, r.y + 7.0, r.w, text(13), if on { WHITE } else if hot { t.ink } else { t.ink2 }, Align::Center);
-            px += pw;
-        }
-        let head = if self.net.is_empty() { "All networks".to_string() } else { self.net.clone() };
-        g.text(s, &head, x, 41.0, sr.x - x - 16.0, title(24), t.ink, Align::Left);
-        let span = if self.period == Period::Today { "Today so far".into() } else { format!("{} to today", date::long(from)) };
-        g.text(s, &span, x, 73.0, sr.x - x - 16.0, text(13), t.ink2, Align::Left);
-
-        let (top, room) = (108.0, h - 108.0 - 22.0);
-        let lw = ((right - x - 16.0) * 17.0 / 27.0).floor();
-        self.draw_main(s, g, rect(x, top, lw, room), from);
-        self.draw_apps(s, g, rect(x + lw + 16.0, top, right - x - lw - 16.0, room));
+        match self.page { Page::Overview => self.draw_view(s, g, &all, x, right, h), Page::Insights => self.draw_insights(s, g, x, right, h), Page::Settings => self.draw_settings(s, g, x, right, h) }
 
         for (i, (a, icon)) in [(Act::Min, "\u{e921}"), (Act::Max, if self.maximized { "\u{e923}" } else { "\u{e922}" }), (Act::Close, "\u{e8bb}")].into_iter().enumerate() {
             let r = rect(w - 46.0 * (3 - i) as f32, 0.0, 46.0, 34.0);
@@ -355,42 +446,106 @@ impl Ui {
         if let Some(z) = self.focus.and_then(|i| self.zones.get(i)) { g.outline(rect(z.r.x - 1.0, z.r.y - 1.0, z.r.w + 2.0, z.r.h + 2.0), 9.0, 2.0, t.down) }
     }
 
-    fn draw_side(&mut self, s: &Shared, g: &Gfx, h: f32, from: i64) {
+    /// A row of choices where one is picked.
+    fn switch(&mut self, s: &Shared, g: &Gfx, sr: Rect, clip: &Rect, options: impl Iterator<Item = ((String, Act, bool), f32)>) {
         let t = self.theme();
+        g.fill(sr, 11.0, t.card);
+        g.outline(sr, 11.0, 1.0, t.line);
+        let mut px = sr.x + 3.0;
+        for ((name, act, on), pw) in options {
+            let r = rect(px, sr.y + 3.0, pw, sr.h - 6.0);
+            let hot = self.zone(r, clip, act);
+            if on { g.fill(r, 8.0, ACCENT) }
+            if hot && !on { g.fill(r, 8.0, t.hover) }
+            g.text(s, &name, r.x, r.y + (r.h - 17.0) / 2.0, r.w, text(13), if on { WHITE } else if hot { t.ink } else { t.ink2 }, Align::Center);
+            px += pw;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_view(&mut self, s: &Shared, g: &Gfx, all: &Rect, x: f32, right: f32, h: f32) {
+        let t = self.theme();
+        let (from, to) = self.range();
+        // period switch
+        let widths = [56.0, 56.0, 64.0, 84.0, 84.0, 38.0];
+        let sw = widths.iter().sum::<f32>() + 6.0;
+        let sr = rect(right - sw, 46.0, sw, 37.0);
+        let periods = [(Period::Today, "Today"), (Period::Week, "7 days"), (Period::Month, "30 days"), (Period::Cycle, "This month"), (Period::Last, "Last month"), (Period::All, "All")];
+        let now = self.period;
+        self.switch(s, g, sr, all, periods.into_iter().map(|(p, name)| (name.to_string(), Act::Period(p), p == now)).zip(widths));
+        let head = if self.net.is_empty() { "All networks".to_string() } else { self.net.clone() };
+        g.text(s, &head, x, 41.0, sr.x - x - 16.0, title(24), t.ink, Align::Left);
+        let mut span = match self.period {
+            Period::Today => "Today so far".into(),
+            Period::Last => format!("{} to {}", date::long(from), date::long(to)),
+            Period::All => format!("Since {} {}", date::long(from), date::civil(from).0),
+            _ => format!("{} to today", date::long(from)),
+        };
+        if self.ready() && self.since() > from && self.since() != i64::MAX { span += &format!(". History starts {}", date::short(self.since())) }
+        g.text(s, &span, x, 73.0, sr.x - x - 16.0, text(13), t.ink2, Align::Left);
+
+        let (top, room) = (108.0, h - 108.0 - 22.0);
+        let lw = ((right - x - 16.0) * 17.0 / 27.0).floor();
+        self.draw_main(s, g, rect(x, top, lw, room));
+        self.draw_apps(s, g, rect(x + lw + 16.0, top, right - x - lw - 16.0, room));
+    }
+
+    fn draw_side(&mut self, s: &Shared, g: &Gfx, h: f32) {
+        let t = self.theme();
+        let (from, to) = self.range();
         g.fill(rect(0.0, 0.0, SIDE, h), 0.0, t.side);
         g.fill(rect(SIDE - 1.0, 0.0, 1.0, h), 0.0, t.line);
         if let Some(l) = &self.logo { g.icon(l, rect(22.0, 18.0, 32.0, 32.0)) }
         g.text(s, "Data Usage", 65.0, 23.0, 170.0, bold(16), t.ink, Align::Left);
-        g.text(s, "Networks", 24.0, 76.0, 200.0, text(12), t.ink2, Align::Left);
         let side = rect(0.0, 0.0, SIDE, h);
+        for (i, (p, icon, name)) in [(Page::Overview, "\u{e80f}", "Overview"), (Page::Insights, "\u{e9d2}", "Insights"), (Page::Settings, "\u{e713}", "Settings")].into_iter().enumerate() {
+            let r = rect(14.0, 66.0 + 36.0 * i as f32, 219.0, 34.0);
+            let hot = self.zone(r, &side, Act::Page(p));
+            let on = self.page == p;
+            if on { g.fill(r, 9.0, t.sel) } else if hot { g.fill(r, 9.0, t.hover) }
+            g.text(s, icon, r.x + 10.0, r.y + 9.5, 20.0, symbol(15), if on { t.down } else { t.ink2 }, Align::Left);
+            g.text(s, name, r.x + 36.0, r.y + 8.0, 160.0, text(13), t.ink, Align::Left);
+        }
+        g.text(s, "Networks", 24.0, 187.0, 100.0, text(12), t.ink2, Align::Left);
+        if !self.net.is_empty() {
+            let r = rect(162.0, 182.0, 71.0, 24.0);
+            let hot = self.zone(r, &side, Act::Net(String::new()));
+            if hot { g.fill(r, 6.0, t.hover) }
+            g.text(s, "Show all", r.x, 187.0, r.w - 10.0, text(12), t.down, Align::Right);
+        }
         g.text(s, concat!("Version ", env!("CARGO_PKG_VERSION")), 24.0, h - 28.0, 200.0, text(12), t.ink2, Align::Left);
-        self.button(s, g, rect(14.0, h - 66.0, 219.0, 30.0), &side, "Windows data settings", Act::WinSettings);
-        self.button(s, g, rect(14.0, h - 102.0, 219.0, 30.0), &side, "Refresh", Act::Refresh);
-        let sh = s.wrapped_height(&self.status, text(12), 205.0);
-        g.wrap(s, &self.status, 24.0, h - 112.0 - sh, 205.0, text(12), t.ink2);
+        self.button(s, g, rect(14.0, h - 66.0, 219.0, 30.0), &side, "Refresh", Act::Refresh);
+        let status = match self.settings.refresh() {
+            n if n > 0 && self.status.starts_with("Updated") => format!("{}, refreshes every {}", self.status, if n < 60 { format!("{n} s") } else { format!("{} min", n / 60) }),
+            _ => self.status.clone(),
+        };
+        let sh = s.wrapped_height(&status, text(12), 205.0);
+        g.wrap(s, &status, 24.0, h - 76.0 - sh, 205.0, text(12), t.ink2);
 
-        let r = rect(14.0, 97.0, 226.0, (h - 126.0 - sh - 97.0).max(40.0));
-        let mut rows = vec![(String::new(), total(self.sum("", from, i64::MAX)))];
-        let mut nets: Vec<(String, u64)> = self.snap.nets.iter().map(|n| (n.0.clone(), total(sum(&n.1, from, i64::MAX)))).filter(|n| n.1 > 0 || n.0 == self.net || Some(&n.0) == self.snap.current.as_ref()).collect();
+        let r = rect(14.0, 208.0, 226.0, (h - 90.0 - sh - 208.0).max(40.0));
+        let mut nets: Vec<(String, u64)> = self.snap.nets.iter().map(|n| (n.0.clone(), total(sum(&n.1, from, to)))).filter(|n| n.1 > 0 || n.0 == self.net || Some(&n.0) == self.snap.current.as_ref()).collect();
         nets.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-        rows.extend(nets);
+        let all = nets.iter().map(|n| n.1).sum::<u64>().max(1) as f64;
         g.clip(r);
         let mut y = r.y - self.panels[0].scroll;
-        for (n, b) in rows {
-            let live = !n.is_empty() && Some(&n) == self.snap.current.as_ref();
-            let row = rect(r.x, y, 219.0, if live { 51.0 } else { 35.0 });
-            let mid = row.y + row.h / 2.0;
+        for (n, b) in nets {
+            let live = Some(&n) == self.snap.current.as_ref();
+            let row = rect(r.x, y, 219.0, 58.0);
             let hot = self.zone(row, &r, Act::Net(n.clone()));
             if n == self.net { g.fill(row, 9.0, t.sel) } else if hot { g.fill(row, 9.0, t.hover) }
-            g.text(s, if n.is_empty() { "\u{e774}" } else { "\u{e701}" }, row.x + 10.0, mid - 7.5, 20.0, symbol(15), t.ink2, Align::Left);
-            let amount = if self.ready() { sz(b) } else { String::new() };
-            let aw = g.text(s, &amount, row.x + 120.0, mid - 9.0, 89.0, text(13), t.ink2, Align::Right);
-            let name = if n.is_empty() { "All networks" } else { &n };
-            g.text(s, name, row.x + 36.0, if live { row.y + 9.0 } else { mid - 9.0 }, 165.0 - aw, text(13), t.ink, Align::Left);
+            let (x, w, share) = (row.x + 10.0, 199.0, b as f64 / all);
+            let known = self.ready();
+            let aw = g.text(s, &if known { sz(b) } else { "\u{2026}".into() }, x, row.y + 6.0, w, text(13), t.ink, Align::Right);
+            g.text(s, &n, x, row.y + 6.0, w - aw - 10.0, text(13), t.ink, Align::Left);
+            g.fill(rect(x, row.y + 28.0, w, 5.0), 2.5, t.grid);
+            if b > 0 { g.fill(rect(x, row.y + 28.0, (w * share as f32).max(5.0), 5.0), 2.5, t.down) }
+            let part = if !known { String::new() } else if share > 0.0 && share < 0.01 { "Under 1% of total".into() } else { format!("{:.0}% of total", share * 100.0) };
+            let mut tx = x;
             if live {
-                g.fill(rect(row.x + 36.0, row.y + 32.0, 6.0, 6.0), 3.0, GOOD);
-                g.text(s, "Connected", row.x + 47.0, row.y + 27.0, 100.0, text(11), t.ink2, Align::Left);
+                g.fill(rect(x, row.y + 42.0, 6.0, 6.0), 3.0, GOOD);
+                tx += 11.0 + g.text(s, if self.hotspot() { "Hotspot" } else { "Connected" }, x + 11.0, row.y + 37.0, 90.0, text(11), t.ink2, Align::Left);
             }
+            g.text(s, &part, tx, row.y + 37.0, x + w - tx, text(11), t.ink2, if live { Align::Right } else { Align::Left });
             y += row.h + 2.0;
         }
         g.unclip();
@@ -398,51 +553,71 @@ impl Ui {
         self.finish_panel(g, 0, r, content);
     }
 
-    fn buckets(&self, from: i64) -> Vec<Bucket> {
-        let mine = |n: &str| self.net.is_empty() || n == self.net;
+    fn by_month(&self) -> bool { let (from, to) = self.range(); self.period == Period::All && to - from > 62 }
+
+    fn buckets(&self) -> Vec<Bucket> {
+        let (from, to) = self.range();
         if self.period == Period::Today {
-            return (0..24).map(|h| Bucket {
-                label: date::hour_name(h),
-                tip: format!("{} to {}", date::hour_name(h), date::hour_name(h + 1)),
-                b: self.hours.iter().filter(|x| mine(x.0)).filter_map(|x| x.1.get(h)).fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1)),
-            }).collect();
+            let add = |h: usize| self.snap.nets.iter().filter(|n| self.net.is_empty() || n.0 == self.net).filter_map(|n| n.2.get(&from)).fold((0, 0), |a, d| (a.0 + d[h].0, a.1 + d[h].1));
+            return (0..24).map(|h| Bucket { key: format!("{} {h:02}:00", date::iso(from)), label: date::hour_name(h), tip: format!("{} to {}", date::hour_name(h), date::hour_name(h + 1)), b: add(h) }).collect();
         }
-        (from..=date::today()).map(|d| Bucket { label: date::short(d), tip: date::weekday(d), b: self.sum(&self.net, d, d) }).collect()
+        if self.by_month() {
+            let (y, m, _) = date::civil(from);
+            let mut out = Vec::new();
+            let mut d = date::from_civil(y, m, 1);
+            while d <= to {
+                let next = date::add_month(d, 1);
+                out.push(Bucket { key: date::iso(d)[..7].into(), label: date::month_short(d), tip: date::month_name(d), b: self.sum(&self.net, d, next - 1) });
+                d = next;
+            }
+            return out;
+        }
+        (from..=to).map(|d| Bucket { key: date::iso(d), label: date::short(d), tip: date::weekday(d), b: self.sum(&self.net, d, d) }).collect()
     }
 
-    fn compare(&self, from: i64, now: u64) -> String {
-        let len = date::today() - from + 1;
-        let before = total(self.sum(&self.net, from - len, from - 1));
-        if self.period == Period::Today { return format!("Yesterday, full day: {}", sz(before)) }
-        if self.period == Period::Cycle || before == 0 { return String::new() }
+    fn compare(&self, now: u64) -> String {
+        let (from, to) = self.range();
+        let (a, b, name) = match self.period {
+            Period::Today => return format!("Yesterday, full day: {}", sz(total(self.sum(&self.net, from - 1, from - 1)))),
+            Period::All => return String::new(),
+            Period::Cycle => { let a = date::add_month(from, -1); (a, (a + to - from).min(from - 1), "the same days last month".to_string()) }
+            Period::Last => (date::add_month(from, -1), from - 1, "the month before".into()),
+            _ => (from - (to - from + 1), from - 1, format!("the {} days before", to - from + 1)),
+        };
+        let before = total(self.sum(&self.net, a, b));
+        // Comparing with days that were never recorded would mislead.
+        if before == 0 || self.since() > a { return String::new() }
         let c = (now as f64 - before as f64) * 100.0 / before as f64;
-        let span = format!("the {len} days before ({})", sz(before));
+        let span = format!("{name} ({})", sz(before));
         if c.abs() < 1.0 { format!("About the same as {span}") } else { format!("{:.0}% {} than {span}", c.abs(), if c > 0.0 { "more" } else { "less" }) }
     }
 
-    fn draw_main(&mut self, s: &Shared, g: &Gfx, r: Rect, from: i64) {
+    fn draw_main(&mut self, s: &Shared, g: &Gfx, r: Rect) {
         let t = self.theme();
         let view = rect(r.x, r.y, r.w + 14.0, r.h);
         g.clip(view);
         let y0 = r.y - self.panels[1].scroll;
-        let buckets = self.buckets(from);
-        let used = self.sum(&self.net, from, i64::MAX);
+        let (from, to) = self.range();
+        let buckets = self.buckets();
+        let used = self.sum(&self.net, from, to);
         let ready = self.ready();
         let shown: Vec<&Bucket> = buckets.iter().rev().filter(|b| total(b.b) > 0).collect();
         let plot = if self.table { 24.0 * (shown.len() + 1) as f32 } else { 210.0 };
         let c = rect(r.x, y0, r.w, 172.0 + plot + 18.0);
         self.card(g, c);
         let (x, iw) = (c.x + 23.0, c.w - 46.0);
-        g.text(s, &if ready { sz(total(used)) } else { "\u{2026}".into() }, x, c.y + 11.0, iw - 120.0, title(46), t.ink, Align::Left);
-        if ready { g.text(s, &self.compare(from, total(used)), x, c.y + 72.0, iw, text(13), t.ink2, Align::Left); }
+        g.text(s, &if ready { sz(total(used)) } else { "\u{2026}".into() }, x, c.y + 11.0, iw - 190.0, title(46), t.ink, Align::Left);
+        if ready { g.text(s, &self.compare(total(used)), x, c.y + 72.0, iw, text(13), t.ink2, Align::Left); }
         self.button(s, g, rect(c.x + c.w - 128.0, c.y + 19.0, 106.0, 30.0), &view, if self.table { "Show as graph" } else { "Show as table" }, Act::Table);
+        self.button(s, g, rect(c.x + c.w - 204.0, c.y + 19.0, 68.0, 30.0), &view, "Export", Act::Export);
         let today = self.period == Period::Today;
-        let n = if today { date::hour() + 1 } else { buckets.len() };
+        let n = if today { date::hour() + 1 } else { (to - from.max(self.since().min(to)) + 1) as usize };
+        let month = self.by_month();
         let peak = buckets.iter().max_by_key(|b| total(b.b)).filter(|b| total(b.b) > 0);
         let stats = [
             ("Downloaded", sz(used.0), Some(t.down)), ("Uploaded", sz(used.1), Some(t.up)),
             (if today { "Hourly average" } else { "Daily average" }, size(total(used) as f64 / n as f64), None),
-            (if today { "Busiest hour" } else { "Busiest day" }, peak.map_or("None".into(), |b| b.label.clone()), None),
+            (if today { "Busiest hour" } else if month { "Busiest month" } else { "Busiest day" }, peak.map_or("None".into(), |b| b.label.clone()), None),
         ];
         for (i, (label, value, color)) in stats.into_iter().enumerate() {
             let sx = x + iw / 4.0 * i as f32;
@@ -457,7 +632,7 @@ impl Ui {
             let cols = |g: &Gfx, y: f32, v: [&str; 4], k: u32| for (i, v) in v.into_iter().enumerate() {
                 g.text(s, v, x + iw / 4.0 * i as f32, y, iw / 4.0, text(13), k, if i == 0 { Align::Left } else { Align::Right });
             };
-            cols(g, area.y, [if today { "Hour" } else { "Day" }, "Total", "Downloaded", "Uploaded"], t.ink2);
+            cols(g, area.y, [if today { "Hour" } else if month { "Month" } else { "Day" }, "Total", "Downloaded", "Uploaded"], t.ink2);
             for (i, b) in shown.iter().enumerate() { cols(g, area.y + 24.0 * (i + 1) as f32, [&b.tip, &sz(total(b.b)), &sz(b.b.0), &sz(b.b.1)], t.ink) }
         } else {
             self.chart = rect(area.x + 52.0, area.y, area.w - 52.0, area.h).cut(&view);
@@ -519,14 +694,19 @@ impl Ui {
         }
         if let Some(i) = hover {
             let b = &bs[i];
-            let lines = [(b.tip.clone(), t.ink), (sz(total(b.b)) + " total", t.ink), (sz(b.b.0) + " downloaded", t.ink2), (sz(b.b.1) + " uploaded", t.ink2)];
-            let (tw, th) = (136.0, 76.0);
+            // Same colors and order as in the bar, top to bottom.
+            let lines = [(b.tip.clone(), None), (sz(total(b.b)) + " total", None), (sz(b.b.1) + " uploaded", Some(t.up)), (sz(b.b.0) + " downloaded", Some(t.down))];
+            let (tw, th) = (156.0, 80.0);
             let mut tx = x0 + band * (i + 1) as f32 + 6.0;
             if tx + tw > a.x + a.w { tx = x0 + band * i as f32 - tw - 6.0 }
             let r = rect(tx, a.y + 2.0, tw, th);
             g.fill(r, 6.0, t.card);
             g.outline(r, 6.0, 1.0, t.base);
-            for (k, (l, c)) in lines.iter().enumerate() { g.text(s, l, r.x + 10.0, r.y + 6.0 + 16.0 * k as f32, tw - 16.0, text(12), *c, Align::Left); }
+            for (k, (l, c)) in lines.iter().enumerate() {
+                let y = r.y + 6.0 + 17.0 * k as f32;
+                if let Some(c) = c { g.fill(rect(r.x + 10.0, y + 4.0, 9.0, 9.0), 2.0, *c) }
+                g.text(s, l, r.x + if c.is_some() { 25.0 } else { 10.0 }, y, tw - 30.0, text(12), t.ink, Align::Left);
+            }
         }
     }
 
@@ -566,20 +746,22 @@ impl Ui {
 
     /// Redraws only the speed card, once a second.
     pub fn draw_speed(&self, s: &Shared, g: &Gfx) {
+        if self.page != Page::Overview { return }
         g.clip(self.live.0.cut(&self.live.1));
         g.fill(self.live.0, 0.0, self.theme().page);
         self.draw_live(s, g, self.live.0);
         g.unclip();
     }
 
-    pub fn ready(&self) -> bool { !self.snap.nets.is_empty() }
+    /// False until there are numbers to show, so an empty start never looks like "0 KB used".
+    pub fn ready(&self) -> bool { self.loaded || self.snap.nets.iter().any(|n| !n.1.is_empty()) }
 
     fn draw_live(&self, s: &Shared, g: &Gfx, c: Rect) {
         let t = self.theme();
         self.card(g, c);
         let (x, w) = (c.x + 23.0, c.w - 46.0);
         g.text(s, "Speed right now", x, c.y + 19.0, w, bold(14), t.ink, Align::Left);
-        let now = match (self.counters, self.speeds.back()) { (Some(_), Some(l)) => format!("\u{2193} {}     \u{2191} {}", speed(l.0), speed(l.1)), (None, _) if self.ready() => "Not connected".into(), _ => "\u{2026}".into() };
+        let now = match (self.counters, self.speeds.back()) { (Some(_), Some(l)) => format!("\u{2193} {}     \u{2191} {}", speed(l.0), speed(l.1)), (None, _) if self.ready() && self.snap.current.is_none() => "Not connected".into(), _ => "\u{2026}".into() };
         g.text(s, &now, x, c.y + 46.0, w, bold(15), t.ink, Align::Left);
         let (y, h) = (c.y + 74.0, 52.0);
         let top = self.speeds.iter().fold(0f64, |m, s| m.max(s.0).max(s.1));
@@ -597,14 +779,28 @@ impl Ui {
             }
             for q in p.windows(2) { g.line(q[0], q[1], 2.0, color) }
         }
-        let note = if n > 0 { format!("Last 60 seconds, highest {}", speed(top)) } else { "Last 60 seconds".into() };
+        let note = if let Some(t) = self.session_text() { t } else if n > 0 { format!("Last 60 seconds, highest {}", speed(top)) } else { "Last 60 seconds".into() };
         g.text(s, &note, x, y + h + 7.0, w, text(12), t.ink2, Align::Left);
     }
 
     fn draw_apps(&mut self, s: &Shared, g: &Gfx, c: Rect) {
         let t = self.theme();
         self.card(g, c);
-        g.text(s, "Apps", c.x + 23.0, c.y + 19.0, 200.0, bold(14), t.ink, Align::Left);
+        g.text(s, "Apps", c.x + 23.0, c.y + 19.0, 60.0, bold(14), t.ink, Align::Left);
+        let b = rect(c.x + c.w - 173.0, c.y + 14.0, 150.0, 28.0);
+        self.zone(b, &c, Act::Field(SEARCH));
+        let on = self.typing == Some(SEARCH);
+        g.fill(b, 8.0, t.page);
+        g.outline(b, 8.0, if on { 2.0 } else { 1.0 }, if on { t.down } else { t.line });
+        g.text(s, "\u{e721}", b.x + 9.0, b.y + 8.0, 16.0, symbol(12), t.ink2, Align::Left);
+        if self.search.is_empty() && !on { g.text(s, "Find an app", b.x + 28.0, b.y + 5.0, b.w - 34.0, text(13), t.ink2, Align::Left); }
+        let tw = g.text(s, &self.search, b.x + 28.0, b.y + 5.0, b.w - 54.0, text(13), t.ink, Align::Left);
+        if on { g.fill(rect(b.x + 29.0 + if self.search.is_empty() { 0.0 } else { tw }, b.y + 6.0, 1.0, 16.0), 0.0, t.ink) }
+        if !self.search.is_empty() {
+            let r = rect(b.x + b.w - 26.0, b.y + 2.0, 24.0, 24.0);
+            let hot = self.zone(r, &c, Act::ClearSearch);
+            g.text(s, "\u{e711}", r.x, r.y + 7.0, r.w, symbol(10), if hot { t.ink } else { t.ink2 }, Align::Center);
+        }
         let note = if !self.loaded { "Reading..." } else if self.apps.is_empty() { "No app data for this period." } else { "Click an app for details" };
         g.text(s, note, c.x + 23.0, c.y + 38.0, c.w - 46.0, text(13), t.ink2, Align::Left);
         let r = rect(c.x + 8.0, c.y + 62.0, c.w - 14.0, c.h - 72.0);
@@ -613,37 +809,43 @@ impl Ui {
         let sum: f64 = self.apps.iter().map(|a| total(a.use_) as f64).sum();
         let top = self.apps.first().map_or(1.0, |a| total(a.use_).max(1) as f64);
         let apps = std::mem::take(&mut self.apps);
-        let big = apps.iter().take_while(|a| total(a.use_) as f64 >= MB).count();
+        // A search also finds the small apps that are normally summed up in one line.
+        let want = self.search.trim().to_lowercase();
+        let list: Vec<&App> = apps.iter().filter(|a| if want.is_empty() { total(a.use_) as f64 >= MB } else { a.name.to_lowercase().contains(&want) }).collect();
+        let small = if want.is_empty() { apps.len() - list.len() } else { 0 };
         let w = r.w - 12.0;
-        for a in &apps[..big] {
+        if list.is_empty() && !want.is_empty() && self.loaded { g.text(s, "No app matches your search.", r.x + 15.0, y + 8.0, w - 20.0, text(13), t.ink2, Align::Left); }
+        for a in list {
             let row = rect(r.x, y, w, 40.0);
             if self.zone(row, &r, Act::App(a.name.clone())) { g.fill(row, 8.0, t.hover) }
-            if row.y + row.h > r.y && row.y < r.y + r.h {
-                let ic = rect(row.x + 13.0, row.y + 7.0, 26.0, 26.0);
-                match &a.icon {
-                    Some(p) => g.icon(p, ic),
-                    None => {
-                        g.fill(ic, 6.0, t.grid);
-                        g.text(s, &a.name.chars().take(1).collect::<String>().to_uppercase(), ic.x, ic.y + 4.0, ic.w, text(13), t.ink, Align::Center);
-                    }
-                }
-                let tx = row.x + 49.0;
-                let tw = w - 59.0;
-                let sw = g.text(s, &sz(total(a.use_)), tx, row.y + 6.0, tw, bold(13), t.ink, Align::Right);
-                g.text(s, &a.name, tx, row.y + 6.0, tw - sw - 8.0, text(13), t.ink, Align::Left);
-                g.fill(rect(tx, row.y + 29.0, (tw * (total(a.use_) as f64 / top) as f32).max(2.0), 4.0), 1.5, t.down);
-            }
+            if row.y + row.h > r.y && row.y < r.y + r.h { self.app_row(s, g, a, row, top) }
             y += 40.0;
             if self.open.as_ref() == Some(&a.name) { y += self.draw_detail(s, g, a, r.x + 49.0, y, w - 59.0, sum) }
         }
-        if apps.len() > big {
-            g.text(s, &format!("{} more under 1 MB each", apps.len() - big), r.x + 13.0, y + 8.0, w, text(13), t.ink2, Align::Left);
+        if small > 0 {
+            g.text(s, &format!("{} more under 1 MB each", small), r.x + 13.0, y + 8.0, w, text(13), t.ink2, Align::Left);
             y += 34.0;
         }
         self.apps = apps;
         g.unclip();
         let content = y + self.panels[2].scroll - r.y;
         self.finish_panel(g, 2, r, content);
+    }
+
+    fn app_row(&self, s: &Shared, g: &Gfx, a: &App, row: Rect, top: f64) {
+        let t = self.theme();
+        let ic = rect(row.x + 13.0, row.y + 7.0, 26.0, 26.0);
+        match &a.icon {
+            Some(p) => g.icon(p, ic),
+            None => {
+                g.fill(ic, 6.0, t.grid);
+                g.text(s, &a.name.chars().take(1).collect::<String>().to_uppercase(), ic.x, ic.y + 4.0, ic.w, text(13), t.ink, Align::Center);
+            }
+        }
+        let (tx, tw) = (row.x + 49.0, row.w - 59.0);
+        let sw = g.text(s, &sz(total(a.use_)), tx, row.y + 6.0, tw, bold(13), t.ink, Align::Right);
+        g.text(s, &a.name, tx, row.y + 6.0, tw - sw - 8.0, text(13), t.ink, Align::Left);
+        g.fill(rect(tx, row.y + 29.0, (tw * (total(a.use_) as f64 / top) as f32).max(2.0), 4.0), 1.5, t.down);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -670,10 +872,11 @@ impl Ui {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
 
-    fn ui() -> Ui { Ui::new(Settings::load(None), true, std::sync::mpsc::channel().0, Default::default()) }
+    fn net(d: Days) -> Vec<(String, Arc<Days>, Arc<crate::history::Hours>)> { vec![("n".into(), d.into(), Default::default())] }
+    pub fn ui() -> Ui { Ui::new(Settings::load(None), true, std::sync::mpsc::channel().0, Default::default()) }
 
     #[test]
     fn sizes() {
@@ -706,13 +909,14 @@ mod tests {
             for (w, h) in [(1, 1), (64, 64), (300, 200), (1020, 600), (3840, 2160)] {
                 let g = s.image(&f.CreateBitmap(w, h, &GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad).unwrap()).unwrap();
                 let mut u = ui();
-                u.snap.nets = vec![("n".into(), Days::from([(date::today(), (5, 7))]))];
+                u.snap.nets = net(Days::from([(date::today(), (5, 7))]));
                 u.mouse = (w as f32 / 2.0, h as f32 / 2.0);
-                for act in [Act::Table, Act::Limit, Act::Table, Act::Period(Period::Today), Act::Period(Period::Cycle)] {
+                for act in [Act::Table, Act::Limit, Act::Table, Act::Page(Page::Insights), Act::Page(Page::Settings), Act::Page(Page::Overview), Act::Period(Period::Today), Act::Period(Period::Last), Act::Period(Period::All), Act::Period(Period::Cycle)] {
                     u.run(act);
                     g.rt.BeginDraw();
                     u.draw(&s, &g, w as f32, h as f32);
                     u.draw_speed(&s, &g);
+                    u.draw_mini(&s, &g, w as f32, h as f32);
                     g.rt.EndDraw(None, None).unwrap();
                 }
             }
@@ -720,11 +924,84 @@ mod tests {
     }
 
     #[test]
+    fn alerts_once_per_level() {
+        let mut u = ui();
+        u.settings.set("limit:", Some("10".into())).unwrap();
+        let at = |u: &mut Ui, gb: f64| { u.snap.nets = net(Days::from([(date::today(), ((gb * GB) as u64, 0))])); u.alerts().len() };
+        assert_eq!([7.0, 8.5, 8.6, 10.5, 11.0].map(|g| at(&mut u, g)), [0, 1, 0, 1, 0]);
+        let start = u.cycle_start();
+        u.settings.set("alert:", Some(format!("{}:100", start - 31))).unwrap(); // from last month
+        assert_eq!(at(&mut u, 11.0), 1);
+        u.settings.set("alerts", Some("0".into())).unwrap();
+        u.settings.set("alert:", None).unwrap();
+        assert_eq!(at(&mut u, 11.0), 0);
+    }
+
+    #[test]
+    fn auto_refresh_waits_its_turn() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut u = Ui::new(Settings::load(None), true, tx, Default::default());
+        u.load(false);
+        u.auto();
+        assert_eq!(rx.try_iter().count(), 1);
+        u.receive(Msg::Idle(1));
+        u.receive(Msg::Snapshot(Snapshot { nets: net(Days::new()), ..Default::default() }));
+        assert!(!u.ready()); // a network without any numbers yet
+        u.auto();
+        u.auto();
+        assert_eq!(rx.try_iter().count(), 1);
+        u.run(Act::Period(Period::All)); // before any history has arrived
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Load { from: 0, .. })));
+    }
+
+    #[test]
+    fn search_takes_text_and_leaves_the_limit_alone() {
+        let mut u = ui();
+        u.run(Act::Field(SEARCH));
+        for c in "Br\t\u{6}av".chars() { u.typed(c) }
+        u.typed('\u{8}');
+        u.enter();
+        assert_eq!((u.search.as_str(), u.settings.limits().len()), ("Bra", 0));
+    }
+
+    #[test]
+    fn export_is_safe_and_complete() {
+        assert_eq!([cell("a,\"b\""), cell("=1+1"), cell("Plain app")], ["\"a,\"\"b\"\"\"", "'=1+1", "Plain app"]);
+        let mut u = ui();
+        u.period = Period::Week;
+        u.net = "a/b:c".into();
+        u.snap.nets = vec![("a/b:c".into(), Days::from([(date::today(), (3 << 20, 1 << 20))]).into(), Default::default())];
+        let (name, t) = u.csv();
+        assert_eq!(t.lines().count(), 8);
+        assert!(t.contains(&format!("Day,{},3.00,1.00,4.00", date::iso(date::today()))));
+        assert!(!name.contains(['/', ':']));
+    }
+
+    #[test]
+    fn periods_cover_the_right_days() {
+        let mut u = ui();
+        let t = date::today();
+        u.snap.nets = net(Days::from([(t - 200, (GB as u64, 0)), (t, (GB as u64, 0))]));
+        u.settings.set("cycleDay", Some("1".into())).unwrap();
+        u.period = Period::Last;
+        let (a, b) = u.range();
+        let (y, m, _) = date::civil(t);
+        assert_eq!((b + 1, date::add_month(a, 1)), (date::from_civil(y, m, 1), b + 1));
+        u.period = Period::All;
+        assert_eq!((u.range(), u.by_month()), ((t - 200, t), true));
+        assert_eq!(u.buckets().iter().map(|x| total(x.b)).sum::<u64>(), 2 * GB as u64);
+        u.run(Act::Net("n".into()));
+        assert_eq!(u.net, "n");
+        u.run(Act::Net("n".into())); // again: back to all
+        assert_eq!(u.net, "");
+    }
+
+    #[test]
     fn limit_warns() {
         let mut u = ui();
         u.settings.set("limit:", Some("10".into())).unwrap();
         for (gb, mark) in [(7.0, "\u{2713}"), (8.5, "\u{26a0} Close"), (10.5, "\u{26a0} Over")] {
-            u.snap.nets = vec![("n".into(), Days::from([(date::today(), ((gb * GB) as u64, 0))]))];
+            u.snap.nets = net(Days::from([(date::today(), ((gb * GB) as u64, 0))]));
             assert!(u.limit_text().1.starts_with(mark), "{}", u.limit_text().1);
         }
     }
