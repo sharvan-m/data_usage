@@ -81,7 +81,7 @@ def trial(name, exe, spoil):
             until("new file in place", 120, updated)
             h2 = until("new window", 20, lambda: (lambda x: x and pid(x) != p.pid and x)(u.FindWindowW("DataUsageWindow", None)))
             pids.add(pid(h2))
-            assert os.path.normcase(image(pid(h2))) == os.path.normcase(os.path.realpath(app)), image(pid(h2))
+            assert os.path.samefile(image(pid(h2)), app), image(pid(h2))
             assert sha(old) == first and not os.path.exists(new)
             time.sleep(3); assert u.FindWindowW("DataUsageWindow", None) == h2, "the new version didn't stay open"
         print(name, "ok", got[:12], flush=True)

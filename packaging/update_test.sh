@@ -10,11 +10,12 @@ Xvfb :78 -screen 0 1400x900x24 >/dev/null 2>&1 & x=$!
 trap 'pkill -x data-usage || true; kill $x || true' EXIT
 sleep 1; openbox >/dev/null 2>&1 & sleep 1
 # Nobody is here to type a password, so sudo stands in for the system's question.
-printf '#!/bin/sh\n[ "$1" = --version ] && exit 0\n[ -e "%s/refuse" ] && exit 126\nexec sudo -n "$@"\n' "$tmp" > "$tmp/shim/pkexec"
+printf '#!/bin/sh\n[ "$1" = --version ] && exit 0\n[ -e "%s/refuse" ] && touch "%s/asked" && exit 126\nexec sudo -n "$@"\n' "$tmp" "$tmp" > "$tmp/shim/pkexec"
 chmod +x "$tmp/shim/pkexec"; export PATH="$tmp/shim:$PATH"
 
 window() { xdotool search --name '^Data Usage$' 2>/dev/null | tail -1; }
-press() { xdotool mousemove --window "$1" 120 683 click 1; } # the top button above "Refresh"
+# The top button above "Refresh". It sits higher when the message under it takes two or three lines.
+press() { xdotool mousemove --window "$1" 120 683 click 1; sleep 0.7; xdotool mousemove --window "$1" 120 659 click 1; } 2>/dev/null
 trial() { # <program> <name of the download>
     local file="$HOME/.local/share/data-usage/update/$2" w first pid
     "$1" & first=$!
@@ -22,9 +23,10 @@ trial() { # <program> <name of the download>
     test -s "$file"; sleep 3; w=$(window)
     if [ "$2" != "${2%.deb}" ]; then # permission refused: nothing changes, and it can be tried again
         touch "$tmp/refuse"; press "$w"; sleep 2; rm "$tmp/refuse"
+        test -e "$tmp/asked"
         test "$("$1" --version)" = "$was"; kill -0 $first
     fi
-    press "$w"
+    press "$w" || true # the window may be gone before the second click
     for _ in $(seq 40); do [ "$("$1" --version 2>/dev/null)" != "$was" ] && break; sleep 1; done
     test "$("$1" --version)" != "$was"
     sleep 6
