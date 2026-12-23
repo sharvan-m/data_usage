@@ -1,0 +1,28 @@
+name: Something doesn't work
+description: Report a problem with Data Usage
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+      description: The steps to see it again help the most. Screenshots can show the names of your networks and apps, so hide those first.
+    validations: { required: true }
+  - type: dropdown
+    id: system
+    attributes:
+      label: Your system
+      options: [Windows 11, Windows 10, Windows 11 on ARM, Linux (Intel or AMD), Linux on ARM]
+    validations: { required: true }
+  - type: input
+    id: linux
+    attributes:
+      label: On Linux, which distribution and desktop?
+      placeholder: Ubuntu 24.04, GNOME, Wayland
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: At the bottom left of the app
+      placeholder: 2.4.0
+    validations: { required: true }

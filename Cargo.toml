@@ -1,6 +1,6 @@
 [package]
 name = "data_usage"
-version = "2.3.2"
+version = "2.4.0"
 edition = "2021"
 description = "A lightweight data usage monitor for Windows and Linux"
 repository = "https://github.com/sharvan-m/data_usage"
