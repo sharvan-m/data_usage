@@ -82,7 +82,9 @@ def trial(name, exe, spoil):
             h2 = until("new window", 20, lambda: (lambda x: x and pid(x) != p.pid and x)(u.FindWindowW("DataUsageWindow", None)))
             pids.add(pid(h2))
             assert os.path.samefile(image(pid(h2)), app), image(pid(h2))
-            assert sha(old) == first and not os.path.exists(new)
+            assert not os.path.exists(new)
+            # Versions from 2.5.0 on delete the replaced file when they start.
+            until("replaced file deleted", 15, lambda: not os.path.exists(old))
             time.sleep(3); assert u.FindWindowW("DataUsageWindow", None) == h2, "the new version didn't stay open"
         print(name, "ok", got[:12], flush=True)
         return True
