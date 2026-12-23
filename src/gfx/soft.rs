@@ -14,6 +14,8 @@ pub struct Shared {
     fonts: RefCell<FontSystem>,
     shapes: RefCell<SwashCache>,
     family: String,
+    /// Wide fonts are drawn a little smaller, so that everything fits as it was designed to.
+    fit: f32,
     /// Text already laid out, as most of it is the same in the next picture.
     laid: RefCell<HashMap<(String, Font, u32, u32, bool), Rc<Laid>>>,
 }
@@ -25,7 +27,12 @@ impl Shared {
         let has = |f: &FontSystem, n: &str| f.db().faces().any(|x| x.families.iter().any(|y| y.0.eq_ignore_ascii_case(n)));
         let family = family.into_iter().chain(["Inter", "Cantarell", "Noto Sans", "Ubuntu", "Segoe UI", "DejaVu Sans", "Liberation Sans"].map(String::from)).find(|n| has(&fonts, n)).unwrap_or_default();
         if !family.is_empty() { fonts.db_mut().set_sans_serif_family(&family) }
-        Self { fonts: RefCell::new(fonts), shapes: RefCell::new(SwashCache::new()), family, laid: Default::default() }
+        let mut s = Self { fonts: RefCell::new(fonts), shapes: RefCell::new(SwashCache::new()), family, fit: 1.0, laid: Default::default() };
+        // This line is 130 wide in the font the layout was made with.
+        let wide = s.layout("Click an app for details", super::text(13), 1000.0, 1.0, false).width;
+        if wide > 0.0 { s.fit = (130.0 / wide).clamp(0.8, 1.0) }
+        s.laid.borrow_mut().clear();
+        s
     }
 
     fn layout(&self, s: &str, f: Font, width: f32, scale: f32, wrap: bool) -> Rc<Laid> {
@@ -33,7 +40,7 @@ impl Shared {
         if let Some(x) = self.laid.borrow().get(&key) { return x.clone() }
         let size = f.size as f32 / 10.0 * scale;
         let line = (size * 1.33).round();
-        let mut b = Buffer::new_empty(Metrics::new(size, line));
+        let mut b = Buffer::new_empty(Metrics::new(size * self.fit, line));
         b.set_wrap(if wrap { Wrap::WordOrGlyph } else { Wrap::None });
         if !wrap { b.set_ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1))) }
         b.set_size(Some((width * scale).max(1.0).ceil()), None);

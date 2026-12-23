@@ -75,6 +75,37 @@ fn sockets() -> Vec<Socket> {
     out
 }
 
+/// The kernel's announcements of closing connections, with their final counts. Without them, whatever a
+/// connection moved after the last look would have no owner.
+struct Closing(i32);
+impl Closing {
+    fn new() -> Self {
+        unsafe {
+            let s = libc::socket(libc::AF_NETLINK, libc::SOCK_RAW | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK, 4);
+            if s < 0 { return Self(-1) }
+            let room = 1i32 << 20;
+            libc::setsockopt(s, libc::SOL_SOCKET, libc::SO_RCVBUF, &room as *const _ as _, 4);
+            let mut a: libc::sockaddr_nl = std::mem::zeroed();
+            a.nl_family = libc::AF_NETLINK as _;
+            a.nl_groups = 1 | 4; // closing TCP connections, over IPv4 and IPv6
+            if libc::bind(s, &a as *const _ as _, size_of::<libc::sockaddr_nl>() as _) != 0 { libc::close(s); return Self(-1) }
+            Self(s)
+        }
+    }
+    fn take(&self) -> Vec<Socket> {
+        let mut out = Vec::new();
+        let mut buf = vec![0u8; 16384];
+        // Some may be lost when very many close at once (ENOBUFS); reading simply goes on.
+        for _ in 0..20_000 {
+            let n = unsafe { libc::recv(self.0, buf.as_mut_ptr() as _, buf.len(), 0) };
+            if n > 0 { parse(&buf[..n as usize], &mut out); continue }
+            if n == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ENOBUFS) { break }
+        }
+        out
+    }
+}
+impl Drop for Closing { fn drop(&mut self) { if self.0 >= 0 { unsafe { libc::close(self.0); } } } }
+
 /// Which program holds each of these connections. Only this person's own programs can be seen.
 fn owners(wanted: &HashSet<u32>) -> HashMap<u32, String> {
     let mut r = HashMap::new();
@@ -92,8 +123,8 @@ fn owners(wanted: &HashSet<u32>) -> HashMap<u32, String> {
     r
 }
 
-#[derive(Default)]
 struct Meter {
+    closing: Closing,
     /// The adapter in use, its network, and its counters at the last look.
     on: Option<(String, String, Bytes)>,
     named: Option<Instant>,
@@ -103,21 +134,30 @@ struct Meter {
 }
 
 impl Meter {
+    fn new() -> Self { Self { closing: Closing::new(), on: None, named: None, seen: HashMap::new(), apps: HashMap::new(), started: false } }
+
     /// Adds what was used since the last look.
     fn look(&mut self, h: &mut History, away: bool) {
         let now = os::adapter().and_then(|a| Some((os::counters(&a)?, a)));
-        let list = sockets();
-        // New bytes for each connection. At the start they may be old, so they only set the mark.
-        let new: Vec<(u64, u32, Bytes)> = list.iter().map(|s| {
-            let old = self.seen.get(&s.cookie).copied().unwrap_or(if self.started { (0, 0) } else { s.bytes });
-            (s.cookie, s.inode, (s.bytes.0.saturating_sub(old.0), s.bytes.1.saturating_sub(old.1)))
-        }).filter(|x| x.2 != (0, 0)).collect();
-        self.started = true;
-        let unknown: HashSet<u32> = new.iter().filter(|x| x.1 != 0 && !self.apps.contains_key(&x.0)).map(|x| x.1).collect();
+        // The open ones first: one that closes in between is then in both lists, and its final count is used.
+        let mut list = sockets();
+        let closed = self.closing.take();
+        let gone: HashSet<u64> = closed.iter().map(|s| s.cookie).collect();
+        list.retain(|s| !gone.contains(&s.cookie));
+        // Owners are looked up as soon as a connection appears, as it may be gone at the next look.
+        let unknown: HashSet<u32> = list.iter().filter(|s| s.inode != 0 && !self.apps.contains_key(&s.cookie)).map(|s| s.inode).collect();
         if !unknown.is_empty() {
             let found = owners(&unknown);
-            for x in &new { if let (false, true) = (self.apps.contains_key(&x.0), unknown.contains(&x.1)) { self.apps.insert(x.0, found.get(&x.1).cloned().unwrap_or_default()); } }
+            for s in &list { if unknown.contains(&s.inode) { self.apps.insert(s.cookie, found.get(&s.inode).cloned().unwrap_or_default()); } }
         }
+        // New bytes for each connection. At the start they may be old, so they only set the mark.
+        let new: Vec<(String, Bytes)> = list.iter().chain(&closed).filter_map(|s| {
+            let old = self.seen.get(&s.cookie).copied().unwrap_or(if self.started { (0, 0) } else { s.bytes });
+            let b = (s.bytes.0.saturating_sub(old.0), s.bytes.1.saturating_sub(old.1));
+            let app = self.apps.get(&s.cookie).filter(|a| !a.is_empty() && b != (0, 0))?;
+            Some((app.clone(), b))
+        }).collect();
+        self.started = true;
         self.seen = list.iter().map(|s| (s.cookie, s.bytes)).collect();
         let open = &self.seen;
         self.apps.retain(|k, _| open.contains_key(k));
@@ -131,8 +171,7 @@ impl Meter {
             let part = |n: u64, o: u64| if n >= o { n - o } else { n };
             let used = (part(bytes.0, old.0), part(bytes.1, old.1));
             if used != (0, 0) {
-                let apps = new.iter().filter_map(|x| Some((self.apps.get(&x.0).filter(|a| !a.is_empty())?.clone(), x.2))).collect();
-                h.count(net, date::now(), used, apps, away);
+                h.count(net, date::now(), used, new, away);
             }
         }
         let name = if fresh { self.named = Some(Instant::now()); os::describe(&adapter).0 } else { self.on.take().unwrap().1 };
@@ -174,7 +213,7 @@ pub fn run() {
     let _ = std::fs::create_dir_all(&dir);
     unsafe { for s in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] { libc::signal(s, stop as *const () as libc::sighandler_t); } }
     let mut h = History::load(Some(dir.join("history.txt")));
-    let (mut m, idle) = (Meter::default(), Idle::new());
+    let (mut m, idle) = (Meter::new(), Idle::new());
     let (mut saved, mut round) = (Instant::now(), 0u32);
     while !STOP.load(Relaxed) {
         m.look(&mut h, idle.away());
@@ -240,5 +279,13 @@ mod tests {
         let s = sockets().into_iter().find(|s| s.inode == inode).expect("the kernel lists it");
         assert_eq!(s.bytes.0, 50_000);
         assert_eq!(owners(&HashSet::from([inode]))[&inode], std::env::current_exe().unwrap().to_string_lossy());
+        // More data and then goodbye: the announcement has the final count of the same connection.
+        let closing = Closing::new();
+        assert!(closing.0 >= 0);
+        a.write_all(&[1; 7_000]).unwrap();
+        b.read_exact(&mut [0; 7_000]).unwrap();
+        drop((a, b));
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(closing.take().iter().any(|c| c.cookie == s.cookie && c.bytes.0 == 57_000));
     }
 }
