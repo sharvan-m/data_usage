@@ -61,8 +61,14 @@ rec=$(pgrep -f -- '--record' | head -1)
 a=$(cpu $app); b=$(cpu "$rec"); sleep 10
 echo "cpu in 10 s: window $(( $(cpu $app) - a ))0 ms, recorder $(( $(cpu "$rec") - b ))0 ms"
 grep -H VmRSS /proc/$app/status "/proc/$rec/status"
-xdotool search --name '^Data Usage$' windowclose || true; xdotool key --window "$w" alt+F4; sleep 1
+xdotool mousemove --window "$w" 1377 17 click 1; sleep 1 # the close button
 if kill -0 $app 2>/dev/null; then echo "the window didn't close"; exit 1; fi
 kill -0 "$rec" # keeps recording
+# Opened again, the saved numbers are back; and it takes a window torn away by force without complaint.
+"$exe" & app=$!
+sleep 3; w=$(xdotool search --name '^Data Usage$' | tail -1)
+import -window root "$out/6-again.png"
+xdotool windowclose "$w"; wait $app
+test "$(pgrep -fc -- '--record')" = 1
 kill -TERM "$rec"; sleep 1; test -s "$h"
 echo "all good"

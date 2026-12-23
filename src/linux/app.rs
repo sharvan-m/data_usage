@@ -254,9 +254,11 @@ impl State {
             Event::ConfigureNotify(e) => { let s = (e.width as u32, e.height as u32); if s != self.size { self.size = s; self.need(Draw::All) } }
             Event::MapNotify(_) => { self.mapped = true; self.ui.left = false; if self.ui.settings.refresh() > 0 { self.ui.auto() } self.need(Draw::All) }
             Event::UnmapNotify(_) => { self.mapped = false; self.gfx = None; self.pace = 0 }
+            Event::DestroyNotify(_) => { self.mapped = false; self.quit = true }
             Event::ClientMessage(e) => if e.data.as_data32()[0] == self.a.WM_DELETE_WINDOW { self.quit = true },
             Event::PropertyNotify(e) if e.atom == self.a._NET_WM_STATE => {
-                let r = self.c.get_property(false, self.w, e.atom, AtomEnum::ATOM, 0, 32)?.reply()?;
+                // The window can be gone before the answer comes.
+                let Ok(r) = self.c.get_property(false, self.w, e.atom, AtomEnum::ATOM, 0, 32)?.reply() else { return Ok(()) };
                 self.ui.maximized = r.value32().is_some_and(|mut v| v.any(|x| x == self.a._NET_WM_STATE_MAXIMIZED_VERT));
                 self.need(Draw::All);
             }
