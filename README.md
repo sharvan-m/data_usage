@@ -6,7 +6,7 @@
 
 **See how much internet data your Windows PC uses, by app, by day and by network.**
 
-![Version](https://img.shields.io/badge/version-2.3.0-2370cd)
+![Version](https://img.shields.io/badge/version-2.3.1-2370cd)
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-2370cd)
 ![Built with Rust](https://img.shields.io/badge/built%20with-Rust-e76624)
 

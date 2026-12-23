@@ -292,13 +292,13 @@ impl Ui {
     fn toggle(&mut self, s: &Shared, g: &Gfx, r: Rect, clip: &Rect, act: Act, on: bool) {
         let t = self.theme();
         let key = format!("{act:?}");
-        let hot = self.zone(r, clip, act);
+        self.zone(r, clip, act);
         let p = rect(r.x + r.w - 44.0, r.y + (r.h - 24.0) / 2.0, 44.0, 24.0);
         // The knob is squashed flat and long by its own speed, and round again when it arrives.
         let (k, v) = self.glide(&key, on as u32 as f32, 20.0, 0.004);
         let squash = (v.abs() * 1.1).min(8.0);
         let (kw, kh) = (18.0 + squash, 18.0 - squash * 0.45);
-        g.fill(p, 12.0, mix(if hot { t.ink2 } else { t.base }, ACCENT, k));
+        g.fill(p, 12.0, mix(t.base, ACCENT, k));
         g.fill(rect(p.x + 3.0 + (p.w - 6.0 - kw) * k, p.y + (p.h - kh) / 2.0, kw, kh), kh / 2.0, WHITE);
         g.text(s, if on { "On" } else { "Off" }, r.x, r.y + (r.h - 17.0) / 2.0, r.w - 53.0, text(13), if on { t.ink } else { t.ink2 }, Align::Right);
     }

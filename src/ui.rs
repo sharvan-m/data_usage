@@ -648,13 +648,25 @@ impl Ui {
         let mut words = Vec::new();
         for ((name, act, on), pw) in list {
             let r = rect(px, sr.y + 3.0, pw, sr.h - 6.0);
+            let rolls = act == Act::StartDay(0);
             let hot = self.zone(r, clip, act);
             if hot && !on { g.fill(r, 8.0, t.hover) }
-            words.push((name, r, hot));
+            words.push((name, r, hot, rolls));
             px += pw;
         }
         if at.is_some() { g.fill(rect(sr.x + pill.0, sr.y + 3.0, pill.1 - pill.0, sr.h - 6.0), 8.0, ACCENT) }
-        for (name, r, hot) in words {
+        for (name, r, hot, rolls) in words {
+            if let (true, Ok(n)) = (rolls, name.parse::<f32>()) {
+                // Numbers in a row that slides past: a higher one comes in from the right, a lower one from the left.
+                let at = self.glide("day", n, 15.0, 0.004).0;
+                g.clip(r);
+                for k in [at.floor(), at.floor() + 1.0] {
+                    let off = k - at;
+                    if off.abs() < 1.0 { g.text(s, &format!("{k}"), r.x + off * r.w, r.y + (r.h - 17.0) / 2.0, r.w, text(13), WHITE, Align::Center); }
+                }
+                g.unclip();
+                continue;
+            }
             // White only as far as the pill is under the word.
             let under = ((sr.x + pill.1).min(r.x + r.w) - (sr.x + pill.0).max(r.x)).max(0.0) / r.w;
             g.text(s, &name, r.x, r.y + (r.h - 17.0) / 2.0, r.w, text(13), mix(if hot { t.ink } else { t.ink2 }, WHITE, under), Align::Center);
