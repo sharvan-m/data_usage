@@ -45,8 +45,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: windows-2025, target: x86_64-pc-windows-msvc, name: DataUsage.exe }
-          - { os: windows-11-arm, target: aarch64-pc-windows-msvc, name: DataUsage-arm64.exe }
+          - { os: windows-2025, target: x86_64-pc-windows-msvc, name: DataUsage-windows-x64.exe }
+          - { os: windows-11-arm, target: aarch64-pc-windows-msvc, name: DataUsage-windows-arm64.exe }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     defaults: { run: { shell: bash } }

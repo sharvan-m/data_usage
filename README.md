@@ -21,8 +21,8 @@ Data Usage brings the "Data usage" screen from your phone to your PC. On Windows
 
 | Your system | File |
 |---|---|
-| Windows 10 or 11, most PCs | [`DataUsage.exe`](https://github.com/sharvan-m/data_usage/releases/latest/download/DataUsage.exe) |
-| Windows 11 on ARM (Snapdragon) | [`DataUsage-arm64.exe`](https://github.com/sharvan-m/data_usage/releases/latest/download/DataUsage-arm64.exe) |
+| Windows 10 or 11, most PCs | [`DataUsage-windows-x64.exe`](https://github.com/sharvan-m/data_usage/releases/latest/download/DataUsage-windows-x64.exe) |
+| Windows 11 on ARM (Snapdragon) | [`DataUsage-windows-arm64.exe`](https://github.com/sharvan-m/data_usage/releases/latest/download/DataUsage-windows-arm64.exe) |
 | Ubuntu, Debian, Mint | [`DataUsage-linux-x64.deb`](https://github.com/sharvan-m/data_usage/releases/latest/download/DataUsage-linux-x64.deb) |
 | Other Linux, 64-bit Intel or AMD | [`DataUsage-linux-x64.tar.gz`](https://github.com/sharvan-m/data_usage/releases/latest/download/DataUsage-linux-x64.tar.gz) |
 | Linux on 64-bit ARM (Raspberry Pi and others) | [`.deb`](https://github.com/sharvan-m/data_usage/releases/latest/download/DataUsage-linux-arm64.deb) or [`.tar.gz`](https://github.com/sharvan-m/data_usage/releases/latest/download/DataUsage-linux-arm64.tar.gz) |
@@ -84,7 +84,7 @@ Measured as working set on one Windows 11 PC, with the same data. Your numbers w
 
 ### Windows
 
-1. Download `DataUsage.exe` from the [latest release](https://github.com/sharvan-m/data_usage/releases/latest).
+1. Download `DataUsage-windows-x64.exe` from the [latest release](https://github.com/sharvan-m/data_usage/releases/latest).
 2. Put it in a folder of its own that you can write to, such as `C:\Users\you\Apps\DataUsage`.
 3. Open it. The first start reads up to 60 days of history from Windows and finishes that in the background. Later starts show your saved numbers right away. You don't have to wait: choose **Leave and get notified** on the left.
 
