@@ -43,10 +43,11 @@ def end(p):
     h = k.OpenProcess(1, False, p); k.TerminateProcess(h, 0); k.CloseHandle(h)
 
 def click(h):
-    """The update button is the top one above "Refresh"."""
+    """The update button is the top one above "Refresh". It sits higher when the message under it takes more lines."""
     r = W.RECT(); u.GetClientRect(h, C.byref(r)); s = u.GetDpiForWindow(h) / 96
-    at = (int(r.bottom - 117 * s) << 16) | int(120 * s)
-    for m, w in ((0x200, 0), (0x201, 1), (0x202, 0)): u.PostMessageW(h, m, w, at)
+    for up in range(117, 200, 20):
+        at = (int(r.bottom - up * s) << 16) | int(120 * s)
+        for m, w in ((0x200, 0), (0x201, 1), (0x202, 0)): u.PostMessageW(h, m, w, at)
 
 def trial(name, exe, spoil):
     folder = tempfile.mkdtemp(prefix="update_"); app = os.path.join(folder, "DataUsage.exe")
@@ -68,16 +69,20 @@ def trial(name, exe, spoil):
         h = until("window", 20, lambda: u.FindWindowW("DataUsageWindow", None))
         until("old file deleted", 15, lambda: not os.path.exists(old))
         until("download", 60, lambda: os.path.getsize(new) > 100_000)
-        got = sha(new); assert got != first
+        time.sleep(1); got = sha(new); assert got != first
         # Reading older history moves the button, so it is tried until something happens.
         if spoil:
             time.sleep(2); open(new, "ab").write(b"x")
             for _ in range(20): click(h); time.sleep(1)
             assert sha(app) == first and pid(h) == p.pid and not os.path.exists(old), "a changed download was used"
         else:
+            # A program file that is being read can't be replaced: the app has to say so and let the person try again.
+            with open(app, "rb"): click(h); time.sleep(2)
+            assert sha(app) == first and sha(new) == got and pid(h) == p.pid and not os.path.exists(old), "a failed update changed something"
             def updated():
-                if os.path.exists(new) and u.FindWindowW("DataUsageWindow", None) == h: click(h)
-                return sha(app) == got
+                # The program itself is only read once the download is gone, or this would get in the way of replacing it.
+                if not os.path.exists(new): return sha(app) == got
+                if u.FindWindowW("DataUsageWindow", None) == h: click(h)
             until("new file in place", 120, updated)
             h2 = until("new window", 20, lambda: (lambda x: x and pid(x) != p.pid and x)(u.FindWindowW("DataUsageWindow", None)))
             pids.add(pid(h2))
