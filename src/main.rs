@@ -557,6 +557,7 @@ fn handle(st: &mut State, h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> Option<LRE
             if st.ui.dragging(p.1) || st.ui.hit(old) != st.ui.hit(p) || st.ui.cell(p) != st.ui.cell(old) { redraw(h) }
             done
         }
+        WM_SETFOCUS | WM_KILLFOCUS => { st.ui.active = m == WM_SETFOCUS; redraw(h); None }
         WM_MOUSELEAVE => { st.leaving = false; st.ui.mouse = (-1.0, -1.0); redraw(h); done }
         WM_LBUTTONDOWN => {
             let p = st.point(lp);
@@ -728,6 +729,7 @@ fn start() -> Result<()> {
         let mut ui = Ui::new(settings, dark, cmds, latest);
         ui.logo = logo(inst);
         ui.startup = !demo && starts_with_windows();
+        ui.blink = match GetCaretBlinkTime() { 0 => 530, n => n };
         ui.period = match arg("--period").as_deref() { Some("today") => Period::Today, Some("7") => Period::Week, Some("cycle") => Period::Cycle, Some("last") => Period::Last, Some("all") => Period::All, _ => Period::Month };
         if let Some(n) = arg("--net") { ui.net = n }
         if demo { ui.demo_speeds() }

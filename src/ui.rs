@@ -88,6 +88,12 @@ pub struct Ui {
     table: bool,
     limit_open: bool,
     typing: Option<usize>,
+    /// When the text cursor was last used: it stays on while typing and blinks afterwards.
+    caret: i64,
+    /// Milliseconds the text cursor is on and off, as set in Windows; `u32::MAX` means it never blinks.
+    pub blink: u32,
+    /// Does the keyboard belong to this window?
+    pub active: bool,
     open: Option<String>,
     detail: Option<(String, String, Option<Vec<(i64, u64)>>)>,
     speeds: VecDeque<(f64, f64)>,
@@ -136,7 +142,7 @@ impl Ui {
     pub fn new(settings: Settings, dark: bool, cmds: Sender<Cmd>, latest: Arc<AtomicU32>) -> Self {
         Self {
             settings, dark, maximized: false, period: Period::Month, net: String::new(), snap: Default::default(), apps: vec![], loaded: false, grow: 1.0, logo: None,
-            fields: Default::default(), help: String::new(), focus: None, blocked: None, block_note: String::new(), update: None, update_note: String::new(), export_waits: false, motion: Default::default(), job: None, older: None, left: false, asked: date::now(), startup: false, hotkey: true, search: String::new(), page: Page::Overview, week: date::monday(date::today()) - 7, insights: None, session: None, loading: false, status: "Reading from Windows...".into(), table: false, limit_open: false, typing: None,
+            fields: Default::default(), help: String::new(), focus: None, blocked: None, block_note: String::new(), update: None, update_note: String::new(), export_waits: false, motion: Default::default(), job: None, older: None, left: false, asked: date::now(), startup: false, hotkey: true, search: String::new(), page: Page::Overview, week: date::monday(date::today()) - 7, insights: None, session: None, loading: false, status: "Reading from Windows...".into(), table: false, limit_open: false, typing: None, caret: 0, blink: 530, active: false,
             open: None, detail: None, speeds: Default::default(), counters: None, mouse: (-1.0, -1.0), zones: vec![], panels: Default::default(), chart: Rect::default(), grid: Default::default(), live: Default::default(), drag: None, cmds, latest,
         }
     }
@@ -417,6 +423,7 @@ impl Ui {
         let i = match self.focus.as_ref().and_then(|f| self.zones.iter().position(|z| z.act == *f)) { None => if back { n - 1 } else { 0 }, Some(i) => if back { (i + n - 1) % n } else { (i + 1) % n } };
         self.focus = Some(self.zones[i].act.clone());
         self.typing = if let Act::Field(f) = self.zones[i].act { Some(f) } else { None };
+        self.caret = date::now();
     }
 
     pub fn enter(&mut self) -> Ask {
@@ -424,8 +431,18 @@ impl Ui {
         match self.focus.clone().filter(|f| self.zones.iter().any(|z| z.act == *f)) { Some(a) => self.run(a), None => Ask::Nothing }
     }
 
+    /// Is the text cursor in its visible half? Also asks for a picture at the next change.
+    fn caret_on(&self, now: i64) -> bool {
+        if !self.active { return false }
+        if self.blink == u32::MAX { return true }
+        let (since, half) = ((now - self.caret).max(0) / 10_000, self.blink.max(100) as i64);
+        self.motion.borrow_mut().want((half - since % half) as u32 + 5);
+        since / half % 2 == 0
+    }
+
     pub fn typed(&mut self, c: char) {
         let Some(f) = self.typing else { return };
+        self.caret = date::now();
         if f == SEARCH {
             if c == '\u{8}' { self.search.pop(); } else if !c.is_control() && self.search.chars().count() < 40 { self.search.push(c) }
             self.panels[2].scroll = 0.0;
@@ -437,6 +454,7 @@ impl Ui {
 
     pub fn run(&mut self, a: Act) -> Ask {
         if !matches!(a, Act::Field(_)) { self.typing = None }
+        self.caret = date::now();
         match a {
             Act::Period(p) => { self.period = p; self.panels[2].scroll = 0.0; self.load(false) }
             Act::Net(n) => {
@@ -979,7 +997,7 @@ impl Ui {
             g.fill(b, 5.0, t.page);
             g.outline(b, 5.0, if on { 2.0 } else { 1.0 }, if on { t.down } else { t.base });
             let tw = g.text(s, &self.fields[i], b.x + 7.0, b.y + 5.0, b.w - 14.0, text(13), t.ink, Align::Left);
-            if on { g.fill(rect(b.x + 8.0 + tw, b.y + 6.0, 1.0, 15.0), 0.0, t.ink) }
+            if on && self.caret_on(date::now()) { g.fill(rect(b.x + 8.0 + tw, b.y + 6.0, 1.0, 15.0), 0.0, t.ink) }
             g.text(s, unit, b.x + 72.0, y + 5.0, 24.0, text(13), t.ink, Align::Left);
             y += 35.0;
         }
@@ -1038,7 +1056,7 @@ impl Ui {
         g.text(s, "\u{e721}", b.x + 9.0, b.y + 8.0, 16.0, symbol(12), t.ink2, Align::Left);
         if self.search.is_empty() && !on { g.text(s, "Find an app", b.x + 28.0, b.y + 5.0, b.w - 34.0, text(13), t.ink2, Align::Left); }
         let tw = g.text(s, &self.search, b.x + 28.0, b.y + 5.0, b.w - 54.0, text(13), t.ink, Align::Left);
-        if on { g.fill(rect(b.x + 29.0 + if self.search.is_empty() { 0.0 } else { tw }, b.y + 6.0, 1.0, 16.0), 0.0, t.ink) }
+        if on && self.caret_on(date::now()) { g.fill(rect(b.x + 29.0 + if self.search.is_empty() { 0.0 } else { tw }, b.y + 6.0, 1.0, 16.0), 0.0, t.ink) }
         if !self.search.is_empty() {
             let r = rect(b.x + b.w - 26.0, b.y + 2.0, 24.0, 24.0);
             let hot = self.zone(r, &c, Act::ClearSearch);
@@ -1247,6 +1265,22 @@ pub mod tests {
         assert_eq!(t.lines().count(), 8);
         assert!(t.contains(&format!("Day,{},3.00,1.00,4.00", date::iso(date::today()))));
         assert!(!name.contains(['/', ':']));
+    }
+
+    #[test]
+    fn the_text_cursor_blinks() {
+        let mut u = ui();
+        u.run(Act::Field(SEARCH));
+        let at = |u: &Ui, ms: i64| u.caret_on(u.caret + ms * 10_000);
+        assert!(!at(&u, 0)); // another window has the keyboard
+        u.active = true;
+        assert_eq!([0, 500, 540, 1050, 1070].map(|ms| at(&u, ms)), [true, true, false, false, true]);
+        u.caret -= 6_000_000;
+        assert!(!u.caret_on(date::now()));
+        u.typed('a');
+        assert!(u.caret_on(date::now())); // typing keeps it on
+        u.blink = u32::MAX;
+        assert!(at(&u, 540));
     }
 
     #[test]
