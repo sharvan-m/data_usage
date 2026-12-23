@@ -286,6 +286,8 @@ mod tests {
         b.read_exact(&mut [0; 7_000]).unwrap();
         drop((a, b));
         std::thread::sleep(Duration::from_millis(500));
-        assert!(closing.take().iter().any(|c| c.cookie == s.cookie && c.bytes.0 == 57_000));
+        let told = closing.take();
+        let last = told.iter().find(|c| c.cookie == s.cookie).unwrap_or_else(|| panic!("no goodbye from {s:?} in {told:?}"));
+        assert!((57_000..=57_001).contains(&last.bytes.0), "{last:?}"); // the goodbye itself counts as one byte
     }
 }
